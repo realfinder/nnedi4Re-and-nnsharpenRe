@@ -2,7 +2,7 @@
 
 An **unofficial re-imagining** of *nnsharpen*, a neural sharpener that Kevin Stone
 ("tritical") showed sample images of on doom9 but never released. Plugin for
-AviSynth+ and AviSynth 2.6.
+AviSynth+, AviSynth 2.6 and VapourSynth (one DLL for all).
 
 None of his code or weights are used, and he has not reviewed or endorsed this. It is a
 small convolutional network trained from scratch. Done by real.finder using claude.
@@ -14,11 +14,20 @@ Copy into your plugins folder:
 
 Classic AviSynth 2.6 needs `LoadCPlugin("nnsharpenRe.dll")`; `LoadPlugin` does not work there.
 
+VapourSynth (API 4, R55 or newer): put the DLL and the `.bin` file next to each other, in the plugins folder
+or anywhere else with `core.std.LoadPlugin`. The `.avsi` is not used.
+
 ## Use
 ```
 nnsharpenRe_rpow2(factor=4)                          # nnedi4Re + type "t_bx"
 nnsharpenRe_rpow2(factor=2)                          # type "bx"
 nnedi4Re(field=1).nnsharpenRe(type="di", field=1)    # clean up after deinterlacing
+```
+VapourSynth, the same three calls (parameters as below, with 0 and 1 for false and true):
+```
+core.nnedi4re.nnedi4Re_rpow2(clip, rfactor=4).nnsharpenre.nnsharpenRe(type="t_bx", factor=4)
+core.nnedi4re.nnedi4Re_rpow2(clip, rfactor=2).nnsharpenre.nnsharpenRe(type="bx", factor=2)
+core.nnedi4re.nnedi4Re(clip, field=1).nnsharpenre.nnsharpenRe(type="di", field=1)
 ```
 
 ## Types
@@ -32,7 +41,8 @@ nnedi4Re(field=1).nnsharpenRe(type="di", field=1)    # clean up after deinterlac
 ## Parameters
 `type`, `factor`, `strength`, `overshoot`, `threads`, `aa` (edge-directed smoothing, 0-1),
 `xstrength`, `ystrength` (strength by direction), `chroma` (also process U/V), `field`,
-`threads` (0 = automatic: all cores, divided by the Prefetch() count, on AviSynth+),
+`threads` (0 = automatic: all cores, divided by the Prefetch() count on AviSynth+ or by the
+core's threads in VapourSynth),
 `opt` (0 auto, 1 plain C, 2 SSE2, 3 AVX2, 4 AVX-VNNI integer, 5 AVX-512).
 
 ## What to expect
@@ -63,7 +73,7 @@ The source is tested on Linux. The Windows DLLs are cross-compiled with MinGW-w6
 Also reported working on classic AviSynth 2.6.
 
 ## Build
-Windows: `sh build.sh` in `source` (MinGW-w64). Linux, including ARM64: `sh build_linux.sh`.
+Windows: `sh build.sh` in `source` (MinGW-w64). Linux and macOS, including ARM64: `sh build_linux.sh`.
 The ARM64 build was only tried under emulation.
 
 ## License

@@ -10,7 +10,7 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "Comments", "Done by real.finder using claude"
-      VALUE "FileDescription", "nnedi4Re: neural deinterlacer and enlarger for AviSynth"
+      VALUE "FileDescription", "nnedi4Re: neural deinterlacer and enlarger for AviSynth and VapourSynth"
       VALUE "FileVersion", "1.0.0.0"
       VALUE "InternalName", "nnedi4Re"
       VALUE "LegalCopyright", "Copyright (C) 2010-2011 Kevin Stone, 2026 real.finder. GPL-2.0-or-later"
