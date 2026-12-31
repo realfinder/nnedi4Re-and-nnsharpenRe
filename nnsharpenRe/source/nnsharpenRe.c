@@ -1,5 +1,5 @@
 /*
-**   nnsharpenRe v1.0 for AviSynth+ / AviSynth 2.6
+**   nnsharpenRe v1.0 for AviSynth+ / AviSynth 2.6 / VapourSynth
 **
 **   Copyright (C) 2026 real.finder
 **   Done by real.finder using claude
@@ -75,7 +75,7 @@ typedef int vi8 __attribute__((vector_size(32)));
 /* API entry points, resolved at load time so one binary serves both hosts */
 #define API(X) X(avs_add_function) X(avs_new_c_filter) X(avs_set_to_clip) X(avs_release_clip) \
     X(avs_get_frame) X(avs_release_video_frame) X(avs_new_video_frame_a) X(avs_get_pitch_p) \
-    X(avs_get_read_ptr_p) X(avs_get_write_ptr_p) X(avs_get_row_size_p) X(avs_get_height_p) X(avs_bit_blt) X(avs_save_string)
+    X(avs_get_read_ptr_p) X(avs_get_write_ptr_p) X(avs_get_row_size_p) X(avs_get_height_p) X(avs_save_string)
 #define DECL(n) static n##_func p_##n;
 API(DECL)
 static avs_bits_per_component_func p_bits;
@@ -341,20 +341,57 @@ static int smooth_plane(const Filter *f, uint8_t *dst, int dp, int w, int h, flo
     return ok;
 }
 
-static int cpu_count(void);
+static int cpu_count(void)
+{
+#ifdef _WIN32
+    SYSTEM_INFO s; GetSystemInfo(&s); return (int)s.dwNumberOfProcessors;
+#else
+    return (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+}
+/* threads=0: share the cores with the frames the host works on at the same time */
+static void auto_threads(Filter *f, int host_threads)
+{
+    if (f->threads > 0) return;
+    int t = cpu_count() / (host_threads > 1 ? host_threads : 1);
+    f->threads = t < 1 ? 1 : t > 64 ? 64 : t;
+}
+static void copy_rows(uint8_t *dst, int dp, const uint8_t *src, int sp, int rs, int first, int step, int h)
+{
+    for (int y = first; y < h; y += step) memcpy(dst + (ptrdiff_t)y * dp, src + (ptrdiff_t)y * sp, rs);
+}
+
+/* one plane of a frame as either host hands it over; rs: bytes per row, chroma: U or V, process: 0 = copy */
+typedef struct { const uint8_t *src; int sp; uint8_t *dst; int dp, rs, h, chroma, process; } Plane;
+
+/* one plane of frame n; NULL if fine, else the error text */
+static const char *render_plane(const Filter *f, const Plane *p, int n)
+{
+    int w = p->rs / (f->bits == 8 ? 1 : f->bits == 32 ? 4 : 2);
+    /* the di path writes only the rebuilt lines, so start from a copy */
+    if (!p->process || f->di) copy_rows(p->dst, p->dp, p->src, p->sp, p->rs, 0, 1, p->h);
+    if (!p->process) return NULL;
+    float off = p->chroma && f->bits == 32 ? .5f : 0.f;   /* float chroma is centred on 0 */
+    int top = (f->field & 1) ^ (f->field > 1 ? n & 1 : 0);
+    if (f->di && (p->h & 1)) return "nnsharpenRe: di needs even plane heights";
+    if (!process_plane(f, p->src, p->sp, p->dst, p->dp, w, p->h, off, !top)
+        || (f->aa > 0 && !smooth_plane(f, p->dst, p->dp, w, p->h, off)))
+        return "nnsharpenRe: out of memory";
+    if (f->di && f->aa > 0)   /* the source lines stay exactly as they were */
+        copy_rows(p->dst, p->dp, p->src, p->sp, p->rs, top ? 0 : 1, 2, p->h);
+    return NULL;
+}
+
 /* AviSynth+ only; missing in classic 2.6 */
 static size_t (AVSC_CC *p_env_prop)(AVS_ScriptEnvironment *, int);
 static AVS_VideoFrame *AVSC_CC get_frame(AVS_FilterInfo *fi, int n)
 {
     Filter local = *(const Filter *)fi->user_data;
-    if (local.threads <= 0) {      /* auto: share the cores with the Prefetch() threads */
-        int mt = local.mt;          /* from the cache hint, per filter chain */
-        /* filters invoked inside nnedi4Re_rpow2, and AviSynth+ before 3.7.6, get no hint */
-        if (mt < 1 && p_env_prop) mt = (int)p_env_prop(fi->env, 4 /* AVS_AEP_FILTERCHAIN_THREADS */);
-        int t = cpu_count() / (mt > 1 ? mt : 1);
-        local.threads = t < 1 ? 1 : t > 64 ? 64 : t;
-    }
     const Filter *f = &local;
+    int mt = local.mt;          /* the Prefetch() threads from the cache hint, per filter chain */
+    /* filters invoked inside nnedi4Re_rpow2, and AviSynth+ before 3.7.6, get no hint */
+    if (local.threads <= 0 && mt < 1 && p_env_prop) mt = (int)p_env_prop(fi->env, 4 /* AVS_AEP_FILTERCHAIN_THREADS */);
+    auto_threads(&local, mt);
     AVS_VideoFrame *src = p_avs_get_frame(fi->child, n);
     if (!src) return NULL;
     AVS_VideoFrame *dst = p_newp ? p_newp(fi->env, &fi->vi, src)
@@ -365,51 +402,90 @@ static AVS_VideoFrame *AVSC_CC get_frame(AVS_FilterInfo *fi, int n)
         int pl = f->rgb ? rgb[i] : yuv[i];
         int rs = p_avs_get_row_size_p(src, pl), h = p_avs_get_height_p(src, pl);
         if (i && (!rs || !h)) continue;
-        const uint8_t *sp = p_avs_get_read_ptr_p(src, pl);
-        uint8_t *dp = p_avs_get_write_ptr_p(dst, pl);
-        int spitch = p_avs_get_pitch_p(src, pl), dpitch = p_avs_get_pitch_p(dst, pl);
         /* luma or R,G,B; U,V only on request; never alpha */
-        int ischroma = !f->rgb && (i == 1 || i == 2);
-        int process = i == 0 || (f->rgb && i < 3) || (ischroma && f->chroma);
-        int w = rs / (f->bits == 8 ? 1 : f->bits == 32 ? 4 : 2);
-        /* the di path writes only the rebuilt lines, so start from a copy */
-        if (!process || f->di) p_avs_bit_blt(fi->env, dp, dpitch, sp, spitch, rs, h);
-        if (process) {
-            float off = ischroma && f->bits == 32 ? .5f : 0.f;   /* float chroma is centred on 0 */
-            int top = (f->field & 1) ^ (f->field > 1 ? n & 1 : 0);
-            if (f->di && (h & 1)) fi->error = "nnsharpenRe: di needs even plane heights";
-            else if (!process_plane(f, sp, spitch, dp, dpitch, w, h, off, !top)
-                     || (f->aa > 0 && !smooth_plane(f, dp, dpitch, w, h, off)))
-                fi->error = "nnsharpenRe: out of memory";
-            else if (f->di && f->aa > 0)   /* the source lines stay exactly as they were */
-                for (int y = top ? 0 : 1; y < h; y += 2)
-                    p_avs_bit_blt(fi->env, dp + (ptrdiff_t)y * dpitch, dpitch, sp + (ptrdiff_t)y * spitch, spitch, rs, 1);
-        }
+        int chroma = !f->rgb && (i == 1 || i == 2);
+        int process = i == 0 || (f->rgb && i < 3) || (chroma && f->chroma);
+        Plane p = { p_avs_get_read_ptr_p(src, pl), p_avs_get_pitch_p(src, pl), p_avs_get_write_ptr_p(dst, pl),
+                    p_avs_get_pitch_p(dst, pl), rs, h, chroma, process };
+        const char *e = render_plane(f, &p, n);
+        if (e) fi->error = e;
     }
     p_avs_release_video_frame(src);
     return dst;
 }
-static void AVSC_CC free_filter(AVS_FilterInfo *fi)
+static void free_data(Filter *f)
 {
-    Filter *f = fi->user_data;
 #ifdef HAVE_AVX2
     for (int l = 0; l < LAYERS; l++) { _mm_free(f->il[l].w); _mm_free(f->il[l].bias); }
 #endif
     free(f);
 }
+static void AVSC_CC free_filter(AVS_FilterInfo *fi) { free_data(fi->user_data); }
 static int AVSC_CC cache_hints(AVS_FilterInfo *fi, int hint, int range)
 {
     if (hint == 514 /* AVS_CACHE_INFORM_NUM_THREADS */ && fi->user_data)
         ((Filter *)fi->user_data)->mt = range;       /* the Prefetch() thread count */
     return hint == AVS_CACHE_GET_MTMODE ? 1 /* MT_NICE_FILTER */ : 0;
 }
-static int cpu_count(void)
+/* type decides the network and the defaults of strength, overshoot and aa */
+static void set_type(Filter *f, const char *type, int factor)
 {
-#ifdef _WIN32
-    SYSTEM_INFO s; GetSystemInfo(&s); return (int)s.dwNumberOfProcessors;
+    int learned = !strncmp(type, "t_", 2);   /* fitted to tritical's sample images */
+    f->di = !strcmp(type, "di") ? 1 : !strcmp(type, "di_photo") ? 2 : 0;
+    f->strength = learned || f->di ? 1.f : .6f;
+    f->overshoot = learned || f->di ? -1.f : 8.f;
+    f->aa = learned ? 1.f : 0.f;
+    for (int i = 0; i < MODELS; i++)
+        if (factor == models[i].factor && !strcmp(type, models[i].type)) f->model = &models[i];
+}
+/* opt: 0 auto, 1 plain C, 2 SSE2, 3 AVX2 (float), 4 AVX-VNNI (integer), 5 AVX-512 (float).
+   auto takes the integer path on CPUs with AVX-VNNI but no AVX-512. */
+static const char *set_opt(Filter *f, int opt)
+{
+    if (opt < 0 || opt > 5) return "nnsharpenRe: opt must be 0..5";
+#ifdef HAVE_AVX2
+    __builtin_cpu_init();
+    f->avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    f->avx512 = __builtin_cpu_supports("avx512f");
+    if ((opt >= 3 && !f->avx2) || (opt == 4 && !__builtin_cpu_supports("avxvnni")) || (opt == 5 && !f->avx512))
+        return "nnsharpenRe: this CPU does not support the requested opt";
+    f->plain_c = opt == 1;
+    if (opt == 1 || opt == 2) f->avx2 = 0;
+    if (opt && opt != 5) f->avx512 = 0;
+    f->vnni = opt == 4 || (!opt && f->avx2 && !f->avx512 && __builtin_cpu_supports("avxvnni"));
 #else
-    return (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (opt > 1) return "nnsharpenRe: only opt 0 and 1 exist on this CPU";
+    f->plain_c = 1;
 #endif
+    return NULL;
+}
+/* checks and last step of the setup, shared by both hosts: NULL if fine, else the error text.
+   msg receives the text of a missing weights file */
+static const char *finish_setup(Filter *f, int opt, char *msg, size_t msgsize)
+{
+    static char path[4096];
+    const char *e;
+    f->overshoot = f->overshoot < 0 ? -1.f : f->overshoot / 255.f;
+    if (f->field < 0 || f->field > 3) return "nnsharpenRe: field must be 0..3 (as the field used with nnedi)";
+    if (f->threads < 0) f->threads = 0;      /* 0: decided at each frame */
+    if (f->threads > 64) f->threads = 64;
+    if (!f->model && !f->di) return "nnsharpenRe: type must be bx, lz3, bc6 (factor 2 or 4) or t_bx, t_lz3 (factor 4 only), or di, di_photo";
+    if (f->bits != 8 && f->bits != 10 && f->bits != 12 && f->bits != 14 && f->bits != 16 && f->bits != 32)
+        return "nnsharpenRe: unsupported bit depth";
+    if ((e = set_opt(f, opt))) return e;
+    if ((e = load_weights(path, sizeof(path)))) {
+        snprintf(msg, msgsize, "%s. Expected: %s", e, path);
+        return msg;
+    }
+#ifdef HAVE_AVX2
+    if (f->vnni)
+        for (int l = 0; l < (f->di ? DI_LAYERS : LAYERS); l++) {
+            int cin = l ? CHANNELS : f->di ? 2 : 1, cout = l == (f->di ? DI_LAYERS : LAYERS) - 1 ? 1 : CHANNELS;
+            if (!ilayer_init(&f->il[l], f->di ? di_w[f->di - 1][l] : f->model->w[l], f->di ? di_b[f->di - 1][l] : f->model->b[l], cin, cout,
+                             f->di ? DI_DILATION[l] : DILATION[l], f->di ? ACT_DI : ACT_UP)) return "nnsharpenRe: out of memory";
+        }
+#endif
+    return NULL;
 }
 
 static AVS_Value AVSC_CC create(AVS_ScriptEnvironment *env, AVS_Value args, void *ud)
@@ -422,75 +498,28 @@ static AVS_Value AVSC_CC create(AVS_ScriptEnvironment *env, AVS_Value args, void
     Filter *f = calloc(1, sizeof(*f));
     if (!f) { err = "nnsharpenRe: out of memory"; goto fail; }
 
-    a = avs_array_elt(args, 1); const char *type = avs_defined(a) ? avs_as_string(a) : "bx";
-    a = avs_array_elt(args, 2); int factor = avs_defined(a) ? avs_as_int(a) : 4;
-    int learned = !strncmp(type, "t_", 2);   /* fitted to tritical's sample images */
-    f->di = !strcmp(type, "di") ? 1 : !strcmp(type, "di_photo") ? 2 : 0;
-    a = avs_array_elt(args, 3); f->strength = avs_defined(a) ? (float)avs_as_float(a) : learned || f->di ? 1.f : .6f;
-    a = avs_array_elt(args, 4); float ov = avs_defined(a) ? (float)avs_as_float(a) : learned || f->di ? -1.f : 8.f;
-    a = avs_array_elt(args, 5); int th = avs_defined(a) ? avs_as_int(a) : 0;
-    f->overshoot = ov < 0 ? -1.f : ov / 255.f;
-    a = avs_array_elt(args, 6); f->aa = avs_defined(a) ? (float)avs_as_float(a) : learned ? 1.f : 0.f;
-    a = avs_array_elt(args, 7); f->sx = avs_defined(a) ? (float)avs_as_float(a) : 1.f;
-    a = avs_array_elt(args, 8); f->sy = avs_defined(a) ? (float)avs_as_float(a) : 1.f;
+#define ARG_F(n, v) if (avs_defined(a = avs_array_elt(args, n))) v = (float)avs_as_float(a)
+#define ARG_I(n, d) (a = avs_array_elt(args, n), avs_defined(a) ? avs_as_int(a) : (d))
+    int factor = ARG_I(2, 4);
+    a = avs_array_elt(args, 1);
+    set_type(f, avs_defined(a) ? avs_as_string(a) : "bx", factor);
+    ARG_F(3, f->strength); ARG_F(4, f->overshoot);
+    f->threads = ARG_I(5, 0);
+    ARG_F(6, f->aa);
+    f->sx = f->sy = 1.f;
+    ARG_F(7, f->sx); ARG_F(8, f->sy);
     a = avs_array_elt(args, 9); f->chroma = avs_defined(a) ? avs_as_bool(a) : 0;
-    a = avs_array_elt(args, 10); f->field = avs_defined(a) ? avs_as_int(a) : 1;
-    if (f->field < 0 || f->field > 3) { err = "nnsharpenRe: field must be 0..3 (as the field used with nnedi)"; goto fail; }
-    f->threads = th > 0 ? th : 0;      /* 0: decided at each frame */
-    if (f->threads > 64) f->threads = 64;
-
-    for (int i = 0; i < MODELS; i++)
-        if (factor == models[i].factor && !strcmp(type, models[i].type)) f->model = &models[i];
-    if (f->model || f->di) {
-        static char path[4096];
-        const char *e = load_weights(path, sizeof(path));
-        if (e) {
-            char msg[4400];
-            snprintf(msg, sizeof(msg), "%s. Expected: %s", e, path);
-            err = p_avs_save_string(env, msg, -1);
-            goto fail;
-        }
-    }
-    if (!f->model && !f->di) { err = "nnsharpenRe: type must be bx, lz3, bc6 (factor 2 or 4) or t_bx, t_lz3 (factor 4 only), or di, di_photo"; goto fail; }
+    f->field = ARG_I(10, 1);
     if (!avs_has_video(&fi->vi) || !avs_is_planar(&fi->vi)) {
         err = "nnsharpenRe: input must be planar (Y, YUV or planar RGB); convert YUY2/RGB32/RGB24 first"; goto fail;
     }
     f->bits = p_bits ? p_bits(&fi->vi) : 8;
-    if (f->bits != 8 && f->bits != 10 && f->bits != 12 && f->bits != 14 && f->bits != 16 && f->bits != 32) {
-        err = "nnsharpenRe: unsupported bit depth"; goto fail;
-    }
     f->rgb = p_prgb ? (p_prgb(&fi->vi) || (avs_is_rgb(&fi->vi) && avs_is_planar(&fi->vi))) : 0;
-#ifdef HAVE_AVX2
-    __builtin_cpu_init();
-    f->avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-    f->avx512 = __builtin_cpu_supports("avx512f");
-#endif
-    /* opt: 0 auto, 1 plain C, 2 SSE2, 3 AVX2 (float), 4 AVX-VNNI (integer), 5 AVX-512 (float).
-       auto takes the integer path on CPUs with AVX-VNNI but no AVX-512. */
-    {
-        a = avs_array_elt(args, 11); int opt = avs_defined(a) ? avs_as_int(a) : 0;
-        if (opt < 0 || opt > 5) { err = "nnsharpenRe: opt must be 0..5"; goto fail; }
-#ifdef HAVE_AVX2
-        if ((opt >= 3 && !f->avx2) || (opt == 4 && !__builtin_cpu_supports("avxvnni")) || (opt == 5 && !f->avx512)) {
-            err = "nnsharpenRe: this CPU does not support the requested opt"; goto fail;
-        }
-        f->plain_c = opt == 1;
-        if (opt == 1 || opt == 2) f->avx2 = 0;
-        if (opt && opt != 5) f->avx512 = 0;
-        f->vnni = opt == 4 || (!opt && f->avx2 && !f->avx512 && __builtin_cpu_supports("avxvnni"));
-#else
-        if (opt > 1) { err = "nnsharpenRe: only opt 0 and 1 exist on this CPU"; goto fail; }
-        f->plain_c = 1;
-#endif
+    char msg[4400];
+    if ((err = finish_setup(f, ARG_I(11, 0), msg, sizeof(msg)))) {
+        if (err == msg) err = p_avs_save_string(env, msg, -1);
+        goto fail;
     }
-#ifdef HAVE_AVX2
-    if (f->vnni)
-        for (int l = 0; l < (f->di ? DI_LAYERS : LAYERS); l++) {
-            int cin = l ? CHANNELS : f->di ? 2 : 1, cout = l == (f->di ? DI_LAYERS : LAYERS) - 1 ? 1 : CHANNELS;
-            if (!ilayer_init(&f->il[l], f->di ? di_w[f->di - 1][l] : f->model->w[l], f->di ? di_b[f->di - 1][l] : f->model->b[l], cin, cout,
-                             f->di ? DI_DILATION[l] : DILATION[l], f->di ? ACT_DI : ACT_UP)) { err = "nnsharpenRe: out of memory"; goto fail; }
-        }
-#endif
     fi->user_data = f;
     fi->get_frame = get_frame;
     fi->free_filter = free_filter;
@@ -500,10 +529,12 @@ static AVS_Value AVSC_CC create(AVS_ScriptEnvironment *env, AVS_Value args, void
     p_avs_release_clip(clip);
     return v;
 fail:
-    free(f);
+    if (f) free_data(f);
     p_avs_release_clip(clip);
     return avs_new_value_error(err);
 }
+
+#include "vs_plugin.h"
 
 static int load_api(void)
 {
@@ -512,7 +543,11 @@ static int load_api(void)
     if (!m) return 0;
 #define SYM(n) ((void *)GetProcAddress(m, n))
 #else
+#ifdef __APPLE__
+    void *m = dlopen("libavisynth.dylib", RTLD_LAZY);
+#else
     void *m = dlopen("libavisynth.so", RTLD_LAZY);
+#endif
     if (!m) return 0;
 #define SYM(n) dlsym(m, n)
 #endif

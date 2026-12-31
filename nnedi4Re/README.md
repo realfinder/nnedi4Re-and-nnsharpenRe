@@ -2,7 +2,7 @@
 
 An **unofficial re-imagining** of *nnedi4*, the successor to nnedi3 that its author
 (Kevin Stone, "tritical") described on doom9 but never released. Plugin for
-AviSynth+ and AviSynth 2.6.
+AviSynth+, AviSynth 2.6 and VapourSynth (one DLL for all).
 
 This is **not** tritical's nnedi4, and he has not reviewed or endorsed it. It is nnedi3
 modified along the lines of his public posts, with its output compared against the few
@@ -14,11 +14,19 @@ Copy **both** files from `x64` (or `x86`) into your plugins folder:
 
 Classic AviSynth 2.6 needs `LoadCPlugin("nnedi4Re.dll")`; `LoadPlugin` does not work there.
 
+VapourSynth (API 4, R55 or newer): put both files next to each other, in the plugins folder or
+anywhere else with `core.std.LoadPlugin`.
+
 ## Use
 ```
 nnedi4Re(field=1)                  # deinterlace, same rate
 nnedi4Re(field=-2)                 # bob, parity from the source
 nnedi4Re_rpow2(rfactor=4)          # enlarge, built in (no .avsi needed)
+```
+VapourSynth:
+```
+core.nnedi4re.nnedi4Re(clip, field=1)
+core.nnedi4re.nnedi4Re_rpow2(clip, rfactor=4)
 ```
 
 ## Parameters
@@ -34,6 +42,16 @@ nnedi4Re_rpow2(rfactor=4)          # enlarge, built in (no .avsi needed)
 | border | true | repeat the outer field row (false: mirror, as nnedi3) |
 
 `nnedi4Re_rpow2` also takes `rfactor`, `cshift` ("Spline36Resize"), `fwidth`, `fheight`.
+
+VapourSynth has the same parameters with these differences:
+- `planes` (a list, default all) replaces `Y`, `U`, `V`.
+- `field=-1` and `-2` take the parity from the frame property `_Field` or `_FieldBased`; without either the bottom
+  field is kept. `field` 0-3 ignores the properties. The output is marked as progressive.
+- `cshift` names a function of the `resize` plugin (default "Spline36"; "Spline36Resize" also works).
+- `threads=0` divides the cores by the number of threads of the VapourSynth core.
+
+`nnedi4Re` gives the same output in both hosts. `nnedi4Re_rpow2` can differ slightly, because the final shift uses
+the host's own resizer.
 
 Input: planar Y, YUV or planar RGB, 8-16 bit or float (YUV/RGB in rpow2 needs AviSynth+).
 An alpha plane is not interpolated: it is copied, or its lines are doubled with `dh`.
@@ -57,7 +75,7 @@ The source is tested on Linux. The Windows DLLs are cross-compiled with MinGW-w6
 Also reported working on classic AviSynth 2.6.
 
 ## Build
-Windows: `sh build.sh` in `source` (MinGW-w64). Linux, including ARM64: `sh build_linux.sh`.
+Windows: `sh build.sh` in `source` (MinGW-w64). Linux and macOS, including ARM64: `sh build_linux.sh`.
 The ARM64 build was only tried under emulation.
 
 ## License and credits

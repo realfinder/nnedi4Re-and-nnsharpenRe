@@ -1,5 +1,5 @@
 /*
-**   nnedi4Re v1.0 for AviSynth+ / AviSynth 2.6
+**   nnedi4Re v1.0 for AviSynth+ / AviSynth 2.6 / VapourSynth
 **
 **   Copyright (C) 2010-2011 Kevin Stone (tritical) - nnedi3
 **   Copyright (C) 2026 real.finder - modifications
@@ -105,7 +105,7 @@ static const int NNS[5] = { 16, 32, 64, 128, 256 };
 #define API(X) X(avs_add_function) X(avs_new_c_filter) X(avs_set_to_clip) X(avs_release_clip) \
     X(avs_get_frame) X(avs_release_video_frame) X(avs_new_video_frame_a) X(avs_get_pitch_p) \
     X(avs_get_read_ptr_p) X(avs_get_write_ptr_p) X(avs_get_row_size_p) X(avs_get_height_p) \
-    X(avs_bit_blt) X(avs_get_parity) \
+    X(avs_get_parity) \
     X(avs_invoke) X(avs_release_value) X(avs_copy_value) X(avs_take_clip) X(avs_get_video_info) X(avs_save_string) \
     X(avs_get_plane_width_subsampling) X(avs_get_plane_height_subsampling)
 #define DECL(n) static n##_func p_##n;
@@ -371,7 +371,7 @@ static void *thread_main(void *p) { run_task(p); return 0; }
 #endif
 
 /* copy the kept lines of one plane and queue the missing ones; keep: parity (0 = top) of the lines taken from the source */
-static int prepare_plane(const Filter *f, const uint8_t *src, int sp, int sh, uint8_t *dst, int dp,
+static int prepare_plane(const Filter *f, const uint8_t *src, int sp, uint8_t *dst, int dp,
                     int w, int h, int keep, Task *task, void **buf)
 {
     int fh = h / 2, bpp = f->bits == 8 ? 1 : f->bits == 32 ? 4 : 2;
@@ -396,7 +396,6 @@ static int prepare_plane(const Filter *f, const uint8_t *src, int sp, int sh, ui
         if (i >= 0 && i < fh)
             memcpy(dst + (ptrdiff_t)(2 * i + keep) * dp, row, (size_t)w * bpp);
     }
-    (void)sh;
     int off = 1 - keep, n = f->threads;
     *buf = raw;
     for (int i = 0; i < n; i++)
@@ -428,53 +427,79 @@ static int run_tasks(const Filter *f, Task *task)
     return !failed;
 }
 
-static int cpu_count(void);
+static int cpu_count(void)
+{
+#ifdef _WIN32
+    SYSTEM_INFO s; GetSystemInfo(&s); return (int)s.dwNumberOfProcessors;
+#else
+    return (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+}
+/* threads=0: share the cores with the frames the host works on at the same time */
+static void auto_threads(Filter *f, int host_threads)
+{
+    if (f->threads > 0) return;
+    int t = cpu_count() / (host_threads > 1 ? host_threads : 1);
+    f->threads = t < 1 ? 1 : t > 64 ? 64 : t;
+}
+
+/* one plane of a frame as either host hands it over; rs: bytes per row, h: output height */
+typedef struct { const uint8_t *src; int sp; uint8_t *dst; int dp, rs, h; } Plane;
+
+/* one output frame; top: the top field is the one kept. Returns 0 if out of memory */
+static int render(const Filter *f, const Plane *pl, int n, int top)
+{
+    int bpp = f->bits == 8 ? 1 : f->bits == 32 ? 4 : 2, ok = 1;
+    Task task[64];
+    void *buf[3] = { 0 };
+    for (int i = 0; i < f->threads; i++) task[i].n = 0;
+    for (int i = 0; i < n; i++) {
+        const Plane *p = &pl[i];
+        if (!p->rs || !p->h) continue;
+        if (f->proc[i]) {
+            ok &= prepare_plane(f, p->src, p->sp, p->dst, p->dp, p->rs / bpp, p->h, top ? 0 : 1, task, &buf[i]);
+        } else {   /* unprocessed: a copy, or line doubling with dh, so it is never garbage */
+            for (int y = 0; y < p->h; y++)
+                memcpy(p->dst + (ptrdiff_t)y * p->dp, p->src + (ptrdiff_t)(f->dh ? y / 2 : y) * p->sp, p->rs);
+        }
+    }
+    ok &= run_tasks(f, task);
+    for (int i = 0; i < 3; i++) free(buf[i]);
+    return ok;
+}
+static int double_rate(const Filter *f) { return f->field > 1 || f->field == -2; }
+/* field: 0 keep bottom, 1 keep top, -1 by parity; 2,3,-2 the same at double rate. parity: 1 = the source frame is top first */
+static int keep_top(const Filter *f, int n, int parity)
+{
+    int top = f->field < 0 ? parity : f->field & 1;
+    return double_rate(f) ? top ^ (n & 1) : top;
+}
+
 /* AviSynth+ only; missing in classic 2.6 */
 static size_t (AVSC_CC *p_env_prop)(AVS_ScriptEnvironment *, int);
 static AVS_VideoFrame *AVSC_CC get_frame(AVS_FilterInfo *fi, int n)
 {
     Filter local = *(const Filter *)fi->user_data;
-    if (local.threads <= 0) {      /* auto: share the cores with the Prefetch() threads */
-        int mt = local.mt;          /* from the cache hint, per filter chain */
-        /* filters invoked inside nnedi4Re_rpow2, and AviSynth+ before 3.7.6, get no hint */
-        if (mt < 1 && p_env_prop) mt = (int)p_env_prop(fi->env, 4 /* AVS_AEP_FILTERCHAIN_THREADS */);
-        int t = cpu_count() / (mt > 1 ? mt : 1);
-        local.threads = t < 1 ? 1 : t > 64 ? 64 : t;
-    }
     const Filter *f = &local;
-    int sn = f->field > 1 || f->field == -2 ? n / 2 : n, top;   /* double rate: two outputs per source frame */
+    int mt = local.mt;          /* the Prefetch() threads from the cache hint, per filter chain */
+    /* filters invoked inside nnedi4Re_rpow2, and AviSynth+ before 3.7.6, get no hint */
+    if (local.threads <= 0 && mt < 1 && p_env_prop) mt = (int)p_env_prop(fi->env, 4 /* AVS_AEP_FILTERCHAIN_THREADS */);
+    auto_threads(&local, mt);
+    int sn = double_rate(f) ? n / 2 : n;
     AVS_VideoFrame *src = p_avs_get_frame(fi->child, sn);
     if (!src) return NULL;
-    /* field: 0 keep bottom, 1 keep top, -1 by parity; 2,3,-2 the same at double rate */
-    if (f->field == -1 || f->field == -2) top = p_avs_get_parity(fi->child, sn);
-    else top = f->field & 1;
-    if (f->field > 1 || f->field == -2) top ^= n & 1;
+    int top = keep_top(f, n, f->field < 0 ? p_avs_get_parity(fi->child, sn) : 0);
     AVS_VideoFrame *dst = p_newp ? p_newp(fi->env, &fi->vi, src)
                                  : p_avs_new_video_frame_a(fi->env, &fi->vi, AVS_FRAME_ALIGN);
     static const int yuv[4] = { AVS_PLANAR_Y, AVS_PLANAR_U, AVS_PLANAR_V, AVS_PLANAR_A };
     static const int rgb[4] = { AVS_PLANAR_R, AVS_PLANAR_G, AVS_PLANAR_B, AVS_PLANAR_A };
-    int bpp = f->bits == 8 ? 1 : f->bits == 32 ? 4 : 2;
-    Task task[64];
-    void *buf[3] = { 0 };
-    for (int i = 0; i < f->threads; i++) task[i].n = 0;
+    Plane plane[4];
     for (int i = 0; i < (f->alpha ? 4 : 3); i++) {
         int pl = f->rgb ? rgb[i] : yuv[i];
-        int rs = p_avs_get_row_size_p(dst, pl), h = p_avs_get_height_p(dst, pl);
-        if (!rs || !h) continue;
-        const uint8_t *sp = p_avs_get_read_ptr_p(src, pl);
-        uint8_t *dp = p_avs_get_write_ptr_p(dst, pl);
-        int spitch = p_avs_get_pitch_p(src, pl), dpitch = p_avs_get_pitch_p(dst, pl);
-        if (f->proc[i]) {
-            if (!prepare_plane(f, sp, spitch, p_avs_get_height_p(src, pl), dp, dpitch, rs / bpp, h, top ? 0 : 1, task, &buf[i]))
-                fi->error = "nnedi4Re: out of memory";
-        } else if (!f->dh) {
-            p_avs_bit_blt(fi->env, dp, dpitch, sp, spitch, rs, h);
-        } else {   /* unprocessed plane of a dh clip: line doubling, so it is never garbage */
-            for (int y = 0; y < h; y++) memcpy(dp + (ptrdiff_t)y * dpitch, sp + (ptrdiff_t)(y / 2) * spitch, rs);
-        }
+        plane[i] = (Plane){ p_avs_get_read_ptr_p(src, pl), p_avs_get_pitch_p(src, pl), p_avs_get_write_ptr_p(dst, pl),
+                            p_avs_get_pitch_p(dst, pl), p_avs_get_row_size_p(dst, pl), p_avs_get_height_p(dst, pl) };
     }
-    if (!run_tasks(f, task)) fi->error = "nnedi4Re: out of memory";
-    for (int i = 0; i < 3; i++) free(buf[i]);
+    if (!render(f, plane, f->alpha ? 4 : 3, top)) fi->error = "nnedi4Re: out of memory";
     p_avs_release_video_frame(src);
     return dst;
 }
@@ -482,7 +507,7 @@ static int AVSC_CC get_parity(AVS_FilterInfo *fi, int n)
 {
     const Filter *f = fi->user_data;
     (void)n;
-    return f->field > 1 || f->field == -2 ? 0 : p_avs_get_parity(fi->child, n);
+    return double_rate(f) ? 0 : p_avs_get_parity(fi->child, n);
 }
 static void free_weights(Filter *f)
 {
@@ -499,15 +524,6 @@ static int AVSC_CC cache_hints(AVS_FilterInfo *fi, int hint, int range)
         ((Filter *)fi->user_data)->mt = range;       /* the Prefetch() thread count */
     return hint == AVS_CACHE_GET_MTMODE ? 1 /* MT_NICE_FILTER */ : 0;
 }
-static int cpu_count(void)
-{
-#ifdef _WIN32
-    SYSTEM_INFO s; GetSystemInfo(&s); return (int)s.dwNumberOfProcessors;
-#else
-    return (int)sysconf(_SC_NPROCESSORS_ONLN);
-#endif
-}
-
 static int setup_weights(Filter *f)
 {
     size_t off = PRED;
@@ -543,6 +559,58 @@ found:
     return 1;
 }
 
+/* range checks shared by both hosts; NULL if fine */
+static const char *check_args(const Filter *f)
+{
+    if (f->dilate < 0 || f->dilate > 64) return "nnedi4Re: dilate must be 0..64";
+    if (f->field < -2 || f->field > 3) return "nnedi4Re: field must be -2..3";
+    if (f->nsize < 0 || f->nsize > 6) return "nnedi4Re: nsize must be 0..6";
+    if (f->nns < 0 || f->nns > 4) return "nnedi4Re: nns must be 0..4";
+    if (f->qual < 1 || f->qual > 2) return "nnedi4Re: qual must be 1 or 2";
+    if (f->pscrn < 0 || f->pscrn > 5) return "nnedi4Re: pscrn must be 0 (off), 1-4 (as nnedi3) or 5 (nnedi4 prescreener)";
+    if (f->bits != 8 && f->bits != 10 && f->bits != 12 && f->bits != 14 && f->bits != 16 && f->bits != 32)
+        return "nnedi4Re: unsupported bit depth";
+    if (double_rate(f) && f->dh) return "nnedi4Re: dh cannot be used with field -2, 2 or 3";
+    return NULL;
+}
+/* opt: 0 auto, 1 plain C, 2 SSE2, 3 AVX2, 4 AVX-VNNI, 5 AVX-512, 6 AVX-512 VNNI */
+static const char *set_opt(Filter *f, int opt)
+{
+    if (opt < 0 || opt > 6) return "nnedi4Re: opt must be 0..6";
+#ifdef NN_X86
+    __builtin_cpu_init();
+    f->avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    f->avx512f = __builtin_cpu_supports("avx512f");
+    if ((opt >= 3 && !f->avx2) || (opt == 4 && !__builtin_cpu_supports("avxvnni"))
+        || (opt >= 5 && !(f->avx512f && __builtin_cpu_supports("avx512bw")))
+        || (opt == 6 && !__builtin_cpu_supports("avx512vnni")))
+        return "nnedi4Re: this CPU does not support the requested opt";
+    f->c = opt == 1;
+    if (opt == 1 || opt == 2) f->avx2 = 0;
+    if (opt && opt < 5) f->avx512f = 0;
+    f->dot = f->c ? c_dot : pick_dot(f->avx2, opt);
+#else
+    if (opt > 1) return "nnedi4Re: only opt 0 and 1 exist on this CPU";
+    f->c = 1; f->avx2 = f->avx512f = 0;
+    f->dot = c_dot;
+#endif
+    return NULL;
+}
+/* last step of the setup, after check_args; msg receives the text of a missing weights file */
+static const char *finish_setup(Filter *f, int opt, char *msg, size_t msgsize)
+{
+    static char path[4096];
+    if (f->threads < 0) f->threads = 0;      /* 0: decided at each frame */
+    if (f->threads > 64) f->threads = 64;
+    const char *e = set_opt(f, opt);
+    if (e) return e;
+    if ((e = load_weights(path, sizeof(path)))) {
+        snprintf(msg, msgsize, "%s. Expected: %s", e, path);
+        return msg;
+    }
+    return setup_weights(f) ? NULL : "nnedi4Re: out of memory";
+}
+
 static AVS_Value AVSC_CC create(AVS_ScriptEnvironment *env, AVS_Value args, void *ud)
 {
     (void)ud;
@@ -565,21 +633,12 @@ static AVS_Value AVSC_CC create(AVS_ScriptEnvironment *env, AVS_Value args, void
     f->threads = ARG_I(11, 0);
     f->border = ARG_B(12, 1) ? 1 : 0;
     f->dilate = ARG_I(13, 0);
-    if (f->dilate < 0 || f->dilate > 64) { err = "nnedi4Re: dilate must be 0..64"; goto fail; }
-    if (f->field < -2 || f->field > 3) { err = "nnedi4Re: field must be -2..3"; goto fail; }
-    if (f->nsize < 0 || f->nsize > 6) { err = "nnedi4Re: nsize must be 0..6"; goto fail; }
-    if (f->nns < 0 || f->nns > 4) { err = "nnedi4Re: nns must be 0..4"; goto fail; }
-    if (f->qual < 1 || f->qual > 2) { err = "nnedi4Re: qual must be 1 or 2"; goto fail; }
-    if (f->pscrn < 0 || f->pscrn > 5) { err = "nnedi4Re: pscrn must be 0 (off), 1-4 (as nnedi3) or 5 (nnedi4 prescreener)"; goto fail; }
     if (!avs_has_video(&fi->vi) || !avs_is_planar(&fi->vi)) { err = "nnedi4Re: input must be planar (Y, YUV or planar RGB)"; goto fail; }
     f->bits = p_bits ? p_bits(&fi->vi) : 8;
-    if (f->bits != 8 && f->bits != 10 && f->bits != 12 && f->bits != 14 && f->bits != 16 && f->bits != 32) {
-        err = "nnedi4Re: unsupported bit depth"; goto fail;
-    }
+    if ((err = check_args(f))) goto fail;
     f->alpha = (p_is_yuva && p_is_yuva(&fi->vi)) || (p_is_rgba && p_is_rgba(&fi->vi));
     f->rgb = p_prgb ? (p_prgb(&fi->vi) || (avs_is_rgb(&fi->vi) && avs_is_planar(&fi->vi))) : 0;
-    if ((f->field > 1 || f->field == -2)) {
-        if (f->dh) { err = "nnedi4Re: dh cannot be used with field -2, 2 or 3"; goto fail; }
+    if (double_rate(f)) {
         if (fi->vi.num_frames > 0x3fffffff) { err = "nnedi4Re: clip too long"; goto fail; }
         fi->vi.num_frames *= 2;
         fi->vi.fps_numerator *= 2;
@@ -592,42 +651,11 @@ static AVS_Value AVSC_CC create(AVS_ScriptEnvironment *env, AVS_Value args, void
         if ((fi->vi.height >> sy) < 4 || ((fi->vi.height >> sy) & 1)) { err = "nnedi4Re: plane height must be even and at least 4"; goto fail; }
     }
     fi->vi.image_type &= ~(AVS_IT_BFF | AVS_IT_TFF | AVS_IT_FIELDBASED);
-    if (f->threads < 0) f->threads = 0;      /* 0: decided at each frame */
-    if (f->threads > 64) f->threads = 64;
-    {
-        /* opt: 0 auto, 1 plain C, 2 SSE2, 3 AVX2, 4 AVX-VNNI, 5 AVX-512, 6 AVX-512 VNNI */
-        int opt = ARG_I(14, 0);
-        if (opt < 0 || opt > 6) { err = "nnedi4Re: opt must be 0..6"; goto fail; }
-#ifdef NN_X86
-        __builtin_cpu_init();
-        f->avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-        f->avx512f = __builtin_cpu_supports("avx512f");
-        if ((opt >= 3 && !f->avx2) || (opt == 4 && !__builtin_cpu_supports("avxvnni"))
-            || (opt >= 5 && !(f->avx512f && __builtin_cpu_supports("avx512bw")))
-            || (opt == 6 && !__builtin_cpu_supports("avx512vnni"))) {
-            err = "nnedi4Re: this CPU does not support the requested opt"; goto fail;
-        }
-        f->c = opt == 1;
-        if (opt == 1 || opt == 2) f->avx2 = 0;
-        if (opt && opt < 5) f->avx512f = 0;
-        f->dot = f->c ? c_dot : pick_dot(f->avx2, opt);
-#else
-        if (opt > 1) { err = "nnedi4Re: only opt 0 and 1 exist on this CPU"; goto fail; }
-        f->c = 1; f->avx2 = f->avx512f = 0;
-        f->dot = c_dot;
-#endif
+    char msg[4400];
+    if ((err = finish_setup(f, ARG_I(14, 0), msg, sizeof(msg)))) {
+        if (err == msg) err = p_avs_save_string(env, msg, -1);
+        goto fail;
     }
-    {
-        static char path[4096];
-        const char *e = load_weights(path, sizeof(path));
-        if (e) {
-            char msg[4400];
-            snprintf(msg, sizeof(msg), "%s. Expected: %s", e, path);
-            err = p_avs_save_string(env, msg, -1);
-            goto fail;
-        }
-    }
-    if (!setup_weights(f)) { err = "nnedi4Re: out of memory"; goto fail; }
     fi->user_data = f;
     fi->get_frame = get_frame;
     fi->get_parity = get_parity;
@@ -644,6 +672,7 @@ fail:
 }
 
 #include "rpow2.h"
+#include "vs_plugin.h"
 
 static int load_api(void)
 {
@@ -652,7 +681,11 @@ static int load_api(void)
     if (!m) return 0;
 #define SYM(n) ((void *)GetProcAddress(m, n))
 #else
+#ifdef __APPLE__
+    void *m = dlopen("libavisynth.dylib", RTLD_LAZY);
+#else
     void *m = dlopen("libavisynth.so", RTLD_LAZY);
+#endif
     if (!m) return 0;
 #define SYM(n) dlsym(m, n)
 #endif
