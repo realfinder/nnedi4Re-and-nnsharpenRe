@@ -121,7 +121,7 @@ static avs_is_yuva_func p_is_yuva;
 static avs_is_planar_rgba_func p_is_rgba;
 
 typedef struct {
-    int field, dh, proc[3], nsize, nns, qual, pscrn, dilate, threads, mt, bits, avx2, avx512f, c, rgb, border;
+    int field, dh, proc[4] /* [3]: alpha, always 0 */, alpha, nsize, nns, qual, pscrn, dilate, threads, mt, bits, avx2, avx512f, c, rgb, border;
     float thresh;
     const float *w[2];          /* predictor weights (padded to a multiple of 8 per neuron) */
     float *wbuf[2];
@@ -451,13 +451,13 @@ static AVS_VideoFrame *AVSC_CC get_frame(AVS_FilterInfo *fi, int n)
     if (f->field > 1 || f->field == -2) top ^= n & 1;
     AVS_VideoFrame *dst = p_newp ? p_newp(fi->env, &fi->vi, src)
                                  : p_avs_new_video_frame_a(fi->env, &fi->vi, AVS_FRAME_ALIGN);
-    static const int yuv[3] = { AVS_PLANAR_Y, AVS_PLANAR_U, AVS_PLANAR_V };
-    static const int rgb[3] = { AVS_PLANAR_R, AVS_PLANAR_G, AVS_PLANAR_B };
+    static const int yuv[4] = { AVS_PLANAR_Y, AVS_PLANAR_U, AVS_PLANAR_V, AVS_PLANAR_A };
+    static const int rgb[4] = { AVS_PLANAR_R, AVS_PLANAR_G, AVS_PLANAR_B, AVS_PLANAR_A };
     int bpp = f->bits == 8 ? 1 : f->bits == 32 ? 4 : 2;
     Task task[64];
     void *buf[3] = { 0 };
     for (int i = 0; i < f->threads; i++) task[i].n = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < (f->alpha ? 4 : 3); i++) {
         int pl = f->rgb ? rgb[i] : yuv[i];
         int rs = p_avs_get_row_size_p(dst, pl), h = p_avs_get_height_p(dst, pl);
         if (!rs || !h) continue;
@@ -576,6 +576,7 @@ static AVS_Value AVSC_CC create(AVS_ScriptEnvironment *env, AVS_Value args, void
     if (f->bits != 8 && f->bits != 10 && f->bits != 12 && f->bits != 14 && f->bits != 16 && f->bits != 32) {
         err = "nnedi4Re: unsupported bit depth"; goto fail;
     }
+    f->alpha = (p_is_yuva && p_is_yuva(&fi->vi)) || (p_is_rgba && p_is_rgba(&fi->vi));
     f->rgb = p_prgb ? (p_prgb(&fi->vi) || (avs_is_rgb(&fi->vi) && avs_is_planar(&fi->vi))) : 0;
     if ((f->field > 1 || f->field == -2)) {
         if (f->dh) { err = "nnedi4Re: dh cannot be used with field -2, 2 or 3"; goto fail; }

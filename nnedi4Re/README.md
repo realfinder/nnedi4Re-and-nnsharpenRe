@@ -36,6 +36,7 @@ nnedi4Re_rpow2(rfactor=4)          # enlarge, built in (no .avsi needed)
 `nnedi4Re_rpow2` also takes `rfactor`, `cshift` ("Spline36Resize"), `fwidth`, `fheight`.
 
 Input: planar Y, YUV or planar RGB, 8-16 bit or float (YUV/RGB in rpow2 needs AviSynth+).
+An alpha plane is not interpolated: it is copied, or its lines are doubled with `dh`.
 
 ## The C path (opt=1)
 Scalar C with no intrinsics, for checking the other paths and for other CPUs. It is much slower
