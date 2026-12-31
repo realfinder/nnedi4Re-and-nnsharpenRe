@@ -80,6 +80,15 @@ static void c_prescreen_new(const uint8_t *top, int stride, const int16_t *ws, u
     }
 }
 
+static void prescreen_old_c(const uint8_t *r0, int fs, int w, const int16_t *ws, uint8_t *mask)
+{
+    for (int x = 0; x < w; x++) mask[x] = c_prescreen_old(r0 + x - 5, fs, ws);
+}
+static void prescreen_new_c(const uint8_t *r0, int fs, int w, const int16_t *ws, uint8_t *mask)
+{
+    for (int x = 0; x < w; x += 4) c_prescreen_new(r0 + x - 6, fs, ws, mask + x);
+}
+
 /* window -> int16, with mstd = { mean, deviation, 1 / deviation, 0 } */
 static void c_extract(const uint8_t *src, int stride, int xd, int yd, float *mstd, float *inputf)
 {
@@ -107,7 +116,7 @@ static void c_dot(const float *dataf, const float *weightsf, float *vals, const 
 }
 
 /* softmax of the first n outputs (nnedi3's e0 approximation of exp) times Elliott of the other n */
-static void c_combine(const float *t, int n, float *mstd)
+static void c_combine(float *t, int n, float *mstd)
 {
     float ws[8] = { 0 }, vs[8] = { 0 };
     for (int i = 0; i < n; i++) {

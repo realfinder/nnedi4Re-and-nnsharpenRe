@@ -30,6 +30,9 @@
 #define NN_X86 1
 #include <xmmintrin.h>
 #else
+#if defined(__aarch64__) && !defined(__AARCH64EB__)
+#define NN_NEON 1
+#endif
 #ifdef _WIN32
 #include <malloc.h>
 static inline void *_mm_malloc(size_t n, size_t a) { return _aligned_malloc(n, a); }

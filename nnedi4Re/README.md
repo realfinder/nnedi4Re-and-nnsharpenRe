@@ -38,7 +38,7 @@ core.nnedi4re.nnedi4Re_rpow2(clip, rfactor=4)
 | thresh | 0.1 | only for pscrn=5 |
 | dilate | 0 (rpow2: 6) | also send neighbours of picked pixels to the net; fixes beaded slanted lines, costs speed |
 | threads | 0 | 0 = automatic: all cores, divided by the Prefetch() count (AviSynth+) |
-| opt | 0 | 0 auto, 1 plain C, 2 SSE2, 3 AVX2, 4 AVX-VNNI, 5 AVX-512, 6 AVX-512 VNNI |
+| opt | 0 | 0 auto, 1 plain C, 2 SSE2, 3 AVX2, 4 AVX-VNNI, 5 AVX-512, 6 AVX-512 VNNI, 7 SSE4.1, 8 AVX, 9 NEON |
 | border | true | repeat the outer field row (false: mirror, as nnedi3) |
 
 `nnedi4Re_rpow2` also takes `rfactor`, `cshift` ("Spline36Resize"), `fwidth`, `fheight`.
@@ -61,14 +61,15 @@ Scalar C with no intrinsics, for checking the other paths and for other CPUs. It
 (about 30-50x for 8-bit in our test). It is not bit-identical to the SIMD code, because that uses
 the CPU's approximate reciprocal: in our tests 8-bit results differed by up to 4 levels on under
 0.1% of pixels. Where the integer prescreeners (pscrn 1-4) decide a pixel differently, high bit
-depths can differ by a few 8-bit levels on a very few pixels. The 32-bit DLL still needs SSE2.
+depths can differ by a few 8-bit levels on a very few pixels. NEON (`opt=9`, AArch64) divides exactly and gives the
+result of the C path. SSE4.1 and AVX give the result of SSE2. The 32-bit DLL still needs SSE2.
 
 ## Differences from nnedi3
 - Only the `etype=0` (absolute error) predictor set; there is no `etype` or `fapprox`, and `opt` has its own numbers (above).
 - 64 of the 70 predictor networks were fine-tuned; the other 6 are nnedi3's.
 - The quality gain over nnedi3 is **small** (a few hundredths of a dB in our tests).
 - Different handling of the top and bottom rows, and fewer breaks in slanted lines with `dilate`.
-- AVX2, AVX-VNNI and AVX-512 code paths for 8-bit; the large speed gain needs AVX-512.
+- SSE4.1, AVX, AVX2, AVX-VNNI, AVX-512 and NEON code paths.
 
 ## Status
 The source is tested on Linux. The Windows DLLs are cross-compiled with MinGW-w64.

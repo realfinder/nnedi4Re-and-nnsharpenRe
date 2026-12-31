@@ -36,7 +36,33 @@ void nnedi3_extract_m8_i16_SSE2(const uint8_t *, const intptr_t, const intptr_t,
 void nnedi3_dotProd_i16_SSE2(const float *, const float *, float *, const intptr_t, const intptr_t, const float *);
 void nnedi3_e0_m16_SSE2(float *, const intptr_t);
 void nnedi3_weightedAvgElliottMul5_m16_SSE2(const float *, const intptr_t, float *);
-int32_t nnedi3_processLine0_SSE2(const uint8_t *, intptr_t, uint8_t *, const uint8_t *, const intptr_t);
+
+/* nnedi3's kernels behind the signatures of the Kernels struct */
+static void prescreen_old_sse2(const uint8_t *r0, int fs, int w, const int16_t *ws, uint8_t *mask)
+{
+    float input[24] __attribute__((aligned(16)));
+    for (int x = 0; x < w; x++) {
+        nnedi3_byte2word48_SSE2(r0 + x - 5, fs / 2, input);
+        nnedi3_computeNetwork0_i16_SSE2(input, (const float *)ws, mask + x);
+    }
+}
+static void prescreen_new_sse2(const uint8_t *r0, int fs, int w, const int16_t *ws, uint8_t *mask)
+{
+    float input[32] __attribute__((aligned(16)));
+    for (int x = 0; x < w; x += 4) {
+        nnedi3_byte2word64_SSE2(r0 + x - 6, fs / 2, input);
+        nnedi3_computeNetwork0new_SSE2(input, (const float *)ws, mask + x);
+    }
+}
+static void extract_sse2(const uint8_t *src, int row, int xd, int yd, float *mstd, float *input)
+{
+    nnedi3_extract_m8_i16_SSE2(src, row / 2, xd, yd, mstd, input);
+}
+static void combine_sse2(float *t, int n, float *mstd)
+{
+    nnedi3_e0_m16_SSE2(t, n);
+    nnedi3_weightedAvgElliottMul5_m16_SSE2(t, n, mstd);
+}
 
 /* same data layout as the SSE2 version: blocks of 4 neurons x 8 int16 weights.
    Two blocks (8 neurons) per pass so that each data load serves four multiply-adds; n is a multiple of 8 */
@@ -68,19 +94,19 @@ AVX2_FN static void dot_i16_avx2(const float *dataf, const float *weightsf, floa
 }
 
 /* AVX2 forms of nnedi3's extract_m8_i16, e0_m16 and weightedAvgElliottMul5 */
-AVX2_FN static void extract_avx2(const uint8_t *src, const intptr_t row, const intptr_t xd, const intptr_t yd, float *mstd, float *inputf)
+AVX2_FN static void extract_avx2(const uint8_t *src, int row, int xd, int yd, float *mstd, float *inputf)
 {
     int16_t *in = (int16_t *)inputf;
     __m128i sum = _mm_setzero_si128();
     __m256i sq = _mm256_setzero_si256();
-    for (intptr_t y = 0; y < yd; y++, src += row, in += xd) {
+    for (int y = 0; y < yd; y++, src += row, in += xd) {
         if (xd == 8) {
             __m128i b = _mm_loadl_epi64((const __m128i *)src), v = _mm_cvtepu8_epi16(b);
             _mm_store_si128((__m128i *)in, v);
             sum = _mm_add_epi32(sum, _mm_sad_epu8(b, _mm_setzero_si128()));
             sq = _mm256_add_epi32(sq, _mm256_zextsi128_si256(_mm_madd_epi16(v, v)));
         } else {
-            for (intptr_t x = 0; x < xd; x += 16) {
+            for (int x = 0; x < xd; x += 16) {
                 __m128i b = _mm_loadu_si128((const __m128i *)(src + x));
                 __m256i v = _mm256_cvtepu8_epi16(b);
                 _mm256_storeu_si256((__m256i *)(in + x), v);
@@ -100,13 +126,13 @@ AVX2_FN static void extract_avx2(const uint8_t *src, const intptr_t row, const i
     else { mstd[1] = sqrtf(var); mstd[2] = 1.f / mstd[1]; }
 }
 /* e0 approximation of exp() and the Elliott-weighted average, n a multiple of 16 */
-AVX2_FN static void combine_avx2(float *t, const intptr_t n, float *mstd)
+AVX2_FN static void combine_avx2(float *t, int n, float *mstd)
 {
     const __m256 hi = _mm256_set1_ps(80.f), lo = _mm256_set1_ps(-80.f), one = _mm256_set1_ps(1.f),
                  mult = _mm256_set1_ps(12102203.161561486f), bias = _mm256_set1_ps(1064866805.0f),
                  abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     __m256 ws = _mm256_setzero_ps(), vs = ws;
-    for (intptr_t i = 0; i < n; i += 8) {
+    for (int i = 0; i < n; i += 8) {
         __m256 e = _mm256_max_ps(_mm256_min_ps(_mm256_loadu_ps(t + i), hi), lo);
         e = _mm256_castsi256_ps(_mm256_cvtps_epi32(_mm256_add_ps(_mm256_mul_ps(e, mult), bias)));
         __m256 v = _mm256_loadu_ps(t + n + i);

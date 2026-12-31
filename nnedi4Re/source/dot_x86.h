@@ -24,7 +24,6 @@
 */
 /* Faster forms of the int16 dot product. All give bit-identical results to dot_i16_avx2: only the instructions
    differ. (nnedi3's SSE2 code, used without AVX2, rounds differently: 1-2 levels on about 1 pixel in 100000.) n = number of neurons (a multiple of 16), len = inputs (a multiple of 8). */
-typedef void (*dot_fn)(const float *, const float *, float *, const intptr_t, const intptr_t, const float *);
 #define INL static inline __attribute__((always_inline))
 #define ENTRY(NAME, TGT)                                                                                   \
     TGT __attribute__((force_align_arg_pointer))                                                           \
@@ -109,17 +108,3 @@ ENTRY(dot_avxvnni, T_AVXVNNI)
 #define T_VNNI512 __attribute__((target("avx512f,avx512bw,avx512vnni")))
 ZMM_KERNEL(dot_avx512bw, T_BW, ACC_BW)
 ZMM_KERNEL(dot_avx512vnni, T_VNNI512, ACC_VNNI)
-
-/* best kernel for this CPU; opt: 0 auto, 2 SSE2, 3 AVX2, 4 AVX-VNNI, 5 AVX-512, 6 AVX-512 VNNI
-   (the caller has checked that the CPU supports it) */
-static dot_fn pick_dot(int avx2, int opt)
-{
-    if (!avx2 || opt == 2) return nnedi3_dotProd_i16_SSE2;
-    if (opt == 3) return dot_i16_avx2;
-    int zmm = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
-    if (opt == 4) return dot_avxvnni;
-    if (zmm && __builtin_cpu_supports("avx512vnni") && opt != 5) return dot_avx512vnni;
-    if (zmm) return dot_avx512bw;
-    if (__builtin_cpu_supports("avxvnni")) return dot_avxvnni;
-    return dot_i16_avx2;
-}

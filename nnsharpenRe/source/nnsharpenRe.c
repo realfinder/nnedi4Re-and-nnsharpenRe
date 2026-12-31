@@ -41,27 +41,111 @@
 #include "compat.h"
 #include "weights_file.h"
 
+typedef float v4 __attribute__((vector_size(16)));
+typedef float v4u __attribute__((vector_size(16), aligned(4), may_alias));
+typedef int vi4 __attribute__((vector_size(16)));
 typedef float v8 __attribute__((vector_size(32)));
 typedef float v8u __attribute__((vector_size(32), aligned(4), may_alias));
 typedef int vi8 __attribute__((vector_size(32)));
 #pragma GCC diagnostic ignored "-Wpsabi"
+/* offsets of the 9 taps from the pixel at x of plane row 0 */
+#define TAPS(y) \
+    int ys_[3] = { y - d < 0 ? 0 : y - d, y, y + d >= h ? h - 1 : y + d }; \
+    ptrdiff_t off[9]; for (int t = 0; t < 9; t++) off[t] = (ptrdiff_t)ys_[t / 3] * stride + (t % 3 - 1) * d;
+#include "c_ref.h"
 #define TARGET
+#define SUFFIX(n) n##_c
+#define AA_SCALAR
+#include "aa_rows.h"
+#undef AA_SCALAR
+#undef SUFFIX
 #define SUFFIX(n) n##_base
+/* OUTS: outputs per pass, as many as the registers hold */
+#define VW 4
+#if defined(__i386__)
+#define OUTS 2
+#elif defined(NN_X86)
+#define OUTS 6
+#else
+#define OUTS 12
+#endif
 #include "kernel.h"
-#if defined(__x86_64__) || defined(__i386__)
+#include "pixels.h"
+#include "aa_rows.h"
+#ifdef NN_X86
 #undef TARGET
 #undef SUFFIX
-#define TARGET __attribute__((target("avx2,fma"), force_align_arg_pointer))
-#define SUFFIX(n) n##_avx2
-#include "kernel.h"
-#define HAVE_AVX2 1
+#define TARGET __attribute__((target("sse4.1"), force_align_arg_pointer))
+#define SUFFIX(n) n##_sse41
+#include "pixels.h"
+#include "aa_rows.h"
+#undef TARGET
+#undef SUFFIX
+#define TARGET __attribute__((target("avx"), force_align_arg_pointer))
+#define SUFFIX(n) n##_avx
+#define VW 8
+#ifdef __i386__
+#define OUTS 2
+#else
+#define OUTS 6
 #endif
-
-#include "c_ref.h"
-#ifdef HAVE_AVX2
+#include "kernel.h"
+#include "pixels.h"
+#include "aa_rows.h"
+#undef TARGET
+#undef SUFFIX
+#define TARGET __attribute__((target("avx2"), force_align_arg_pointer))
+#define SUFFIX(n) n##_avx2
+#include "pixels.h"
+#include "aa_rows.h"
+#define HAVE_AVX2 1
 #include "conv.h"
 #include "conv_i16.h"
 #endif
+
+/* the kernels of one instruction set */
+typedef struct {
+    void (*conv)(const float *in, float *out, int cin, int cout, int x0, int x1, int y0, int y1, int h, int stride, int d,
+                 const float *wt, const float *bias, int leaky);
+    void (*load_row)(const uint8_t *restrict src, int n, int bits, float *restrict o);
+    void (*store_row)(const float *restrict v, int n, int bits, uint8_t *restrict dst);
+    void (*scale_row)(float *restrict o, int n, float a, float b);
+    void (*blend_row)(const float *const row[3], const float *restrict net, const float *restrict gain, float g, float strength, float k,
+                      float overshoot, float off, int n, float *restrict o);
+    void (*gradient_row)(const float *restrict ra, const float *restrict r, const float *restrict rb, int n, float *restrict ox, float *restrict oy);
+    void (*gain_row)(const float *const gx[3], const float *const gy[3], float sx, float sy, int n, float *restrict o);
+    AaRows aa;
+} Kernels;
+#define PIXELS(k, isa) k->load_row = load_row_##isa; k->store_row = store_row_##isa; k->scale_row = scale_row_##isa; \
+    k->blend_row = blend_row_##isa; k->gradient_row = gradient_row_##isa; k->gain_row = gain_row_##isa
+#define AA(k, isa) k->aa = (AaRows){ aa_blur_h_##isa, aa_blur_v_##isa, aa_tensor_##isa, aa_smooth_##isa }
+
+/* opt: 0 auto, 1 plain C, 2 SSE2, 3 AVX2 (float), 4 AVX-VNNI (integer), 5 AVX-512 (float), 7 SSE4.1, 8 AVX, 9 NEON (numbered as in nnedi4Re).
+   auto takes the integer path on CPUs with AVX-VNNI but no AVX-512. Returns 0 if the CPU cannot run it */
+static int pick_kernels(Kernels *k, int opt, int *vnni)
+{
+    *vnni = 0;
+    PIXELS(k, base);
+    if (opt == 1) { k->conv = conv_c; AA(k, c); return 1; }
+    k->conv = conv_base; AA(k, base);
+#ifdef NN_X86
+#define CPU(x) __builtin_cpu_supports(x)
+    __builtin_cpu_init();
+    int avx2 = CPU("avx2") && CPU("fma"), avx512 = avx2 && CPU("avx512f");
+    if (!opt) opt = avx512 ? 5 : avx2 ? CPU("avxvnni") ? 4 : 3 : CPU("avx") ? 8 : CPU("sse4.1") ? 7 : 2;
+    if (opt == 2) return 1;
+    if (opt == 7) { PIXELS(k, sse41); AA(k, sse41); return CPU("sse4.1"); }
+    if (opt == 8) { k->conv = conv_avx; PIXELS(k, avx); AA(k, avx); return CPU("avx"); }
+    PIXELS(k, avx2); AA(k, avx2);
+    k->conv = opt == 5 ? conv_avx512 : conv_avx2m;
+    *vnni = opt == 4;
+    return opt == 3 ? avx2 : opt == 4 ? avx2 && CPU("avxvnni") : opt == 5 ? avx512 : 0;
+#elif defined(NN_NEON)
+    return opt == 0 || opt == 9;
+#else
+    return opt == 0;      /* the compiler's own vectors */
+#endif
+}
 
 #ifndef TILE_W
 #define TILE_W 232
@@ -83,7 +167,8 @@ static avs_is_planar_rgb_func p_prgb;
 static avs_new_video_frame_p_func p_newp;
 
 typedef struct {
-    const Model *model; float strength, overshoot, aa, sx, sy; int di, field, chroma; int threads, mt, bits, avx2, avx512, plain_c, rgb;
+    const Model *model; float strength, overshoot, aa, sx, sy; int di, field, chroma; int threads, mt, bits, rgb;
+    Kernels k;
     int vnni;                       /* use the AVX-VNNI integer path */
 #ifdef HAVE_AVX2
     ILayer il[LAYERS];
@@ -96,42 +181,48 @@ typedef struct {
     float off; int flip;   /* off: added to float chroma; flip: di with the bottom field kept */
 } Job;
 
-static float load(const uint8_t *row, int x, int bits)
+/* n pixels of source row y from x on, those outside the plane repeat its edge */
+static void load_span(const Job *j, int y, int x, int n, float *o)
 {
-    if (bits == 8) return row[x] * (1.f / 255.f);
-    if (bits == 32) return ((const float *)row)[x];
-    return ((const uint16_t *)row)[x] * (1.f / (255.f * (1 << (bits - 8))));
+    int a = x < 0 ? 0 : x, b = x + n > j->w ? j->w : x + n, bpp = j->f->bits == 8 ? 1 : j->f->bits == 32 ? 4 : 2;
+    j->f->k.load_row(j->src + (ptrdiff_t)y * j->sp + (ptrdiff_t)a * bpp, b - a, j->f->bits, o + (a - x));
+    for (int i = x; i < a; i++) o[i - x] = o[a - x];
+    for (int i = b; i < x + n; i++) o[i - x] = o[b - 1 - x];
 }
-static void store(uint8_t *row, int x, float v, int bits)
-{
-    if (bits == 32) { ((float *)row)[x] = v; return; }
-    float s = v * 255.f * (1 << (bits - 8)), mx = (float)((1 << bits) - 1);
-    s = s < 0 ? 0 : s > mx ? mx : s;
-    if (bits == 8) row[x] = (uint8_t)(s + .5f); else ((uint16_t *)row)[x] = (uint16_t)(s + .5f);
-}
+static int inside_plane(const Job *j, int y) { return y < 0 ? 0 : y >= j->h ? j->h - 1 : y; }
 
-/* share of the correction kept at one pixel: xs for detail that varies along x (vertical edges),
-   ys for detail that varies along y (horizontal edges), blended by the local gradient direction */
-static float axis_gain(const Filter *f, const Job *j, int x, int y)
+#define ROWBUF (TILE_W + 8)
+/* the gain of every pixel of one output row, if xstrength and ystrength differ */
+static void axis_gain(const Job *j, int gy, int x0, int n, float *o)
 {
-    float gx2 = 0, gy2 = 0;
-    for (int dy = -1; dy <= 1; dy++) {
-        int yy = y + dy; yy = yy < 0 ? 0 : yy >= j->h ? j->h - 1 : yy;
-        int ya = yy > 0 ? yy - 1 : 0, yb = yy < j->h - 1 ? yy + 1 : yy;
-        const uint8_t *r = j->src + (ptrdiff_t)yy * j->sp;
-        const uint8_t *ra = j->src + (ptrdiff_t)ya * j->sp, *rb = j->src + (ptrdiff_t)yb * j->sp;
-        for (int dx = -1; dx <= 1; dx++) {
-            int xx = x + dx; xx = xx < 0 ? 0 : xx >= j->w ? j->w - 1 : xx;
-            float gx = load(r, xx < j->w - 1 ? xx + 1 : xx, f->bits) - load(r, xx > 0 ? xx - 1 : 0, f->bits);
-            float gy = load(rb, xx, f->bits) - load(ra, xx, f->bits);
-            gx2 += gx * gx; gy2 += gy * gy;
-        }
+    const Filter *f = j->f;
+    float raw[5][ROWBUF], sq[6][ROWBUF];
+    const float *gx[3], *gys[3];
+    for (int i = -2; i <= 2; i++) if (gy + i >= 0 && gy + i < j->h) load_span(j, gy + i, x0 - 2, n + 4, raw[i + 2]);
+    for (int i = 0; i < 3; i++) {
+        int y = inside_plane(j, gy - 1 + i), ya = inside_plane(j, y - 1), yb = inside_plane(j, y + 1);
+        float *u = sq[i], *v = sq[i + 3];
+        f->k.gradient_row(raw[ya - gy + 2] + 1, raw[y - gy + 2] + 1, raw[yb - gy + 2] + 1, n + 2, u, v);
+        if (!x0) { u[0] = u[1]; v[0] = v[1]; }                     /* outside the plane: as at its edge */
+        if (x0 + n == j->w) { u[n + 1] = u[n]; v[n + 1] = v[n]; }
+        gx[i] = u + 1; gys[i] = v + 1;
     }
-    float tr = gx2 + gy2;
-    return tr > 1e-8f ? (f->sx * gx2 + f->sy * gy2) / tr : .5f * (f->sx + f->sy);
+    f->k.gain_row(gx, gys, f->sx, f->sy, n, o);
 }
-
-static void do_tiles(Job *j);
+/* one output row of a tile: source + k * net */
+static void finish_row(const Job *j, int gy, int x0, int n, const float *net, float k)
+{
+    const Filter *f = j->f;
+    float raw[3][ROWBUF], gain[ROWBUF], o[ROWBUF];
+    const float *row[3];
+    int limited = f->overshoot >= 0, split = f->sx != f->sy;
+    for (int i = limited ? 0 : 1; i < (limited ? 3 : 2); i++) load_span(j, inside_plane(j, gy - 1 + i), x0 - 1, n + 2, raw[i]);
+    for (int i = 0; i < 3; i++) row[i] = raw[i] + 1;
+    if (split) axis_gain(j, gy, x0, n, gain);
+    f->k.blend_row(row, net, split ? gain : NULL, f->sx, f->strength, k, f->overshoot, j->off, n, o);
+    int bpp = f->bits == 8 ? 1 : f->bits == 32 ? 4 : 2;
+    f->k.store_row(o, n, f->bits, j->dst + (ptrdiff_t)gy * j->dp + (ptrdiff_t)x0 * bpp);
+}
 
 /* One convolution layer with the best available kernel. Only the part of the tile that the later layers
    can still see is computed: the output area plus "rem" (the sum of the dilations still to come) on each
@@ -142,13 +233,7 @@ static void run_layer(const Filter *f, const float *in, float *out, int cin, int
     int n = (cw + 2 * rem + 31) & ~31, x0 = MARGIN - rem;
     if (x0 + n > w) x0 = w - n;
     int y0 = MARGIN - rem, y1 = MARGIN + ch + rem;
-    if (f->plain_c) { conv_c(in, out, cin, cout, x0, x0 + n, y0, y1, h, stride, d, wt, bias, leaky); return; }
-#ifdef HAVE_AVX2
-    if (f->avx512) conv_avx512(in, out, cin, cout, x0, x0 + n, y0, y1, h, stride, d, wt, bias, leaky);
-    else if (f->avx2) conv_avx2m(in, out, cin, cout, x0, x0 + n, y0, y1, h, stride, d, wt, bias, leaky);
-    else
-#endif
-    conv_base(in, out, cin, cout, x0, x0 + n, y0, y1, h, stride, d, wt, bias, leaky);
+    f->k.conv(in, out, cin, cout, x0, x0 + n, y0, y1, h, stride, d, wt, bias, leaky);
 }
 
 /* Runs the whole network on one tile. a holds cin float planes; a and b are both work buffers of CHANNELS
@@ -194,23 +279,6 @@ static float *run_net(const Filter *f, float *a, float *b, int cin, int n_layers
     return cur;
 }
 
-/* clamp to the 3x3 source range widened by overshoot */
-static float limit(const Filter *f, const Job *j, int gx, int gy, float v)
-{
-    float lo = 1e30f, hi = -1e30f;
-    for (int dy = -1; dy <= 1; dy++) {
-        int yy = gy + dy; yy = yy < 0 ? 0 : yy >= j->h ? j->h - 1 : yy;
-        const uint8_t *r = j->src + (ptrdiff_t)yy * j->sp;
-        for (int dx = -1; dx <= 1; dx++) {
-            int xx = gx + dx; xx = xx < 0 ? 0 : xx >= j->w ? j->w - 1 : xx;
-            float p = load(r, xx, f->bits) + j->off;
-            lo = p < lo ? p : lo; hi = p > hi ? p : hi;
-        }
-    }
-    lo -= f->overshoot; hi += f->overshoot;
-    return v < lo ? lo : v > hi ? hi : v;
-}
-
 /* deinterlace correction: the network runs at field height on [kept lines, rebuilt lines]
    and only the rebuilt lines are changed */
 static void do_tiles_di(Job *j)
@@ -231,27 +299,14 @@ static void do_tiles_di(Job *j)
         for (int c = 0; c < 2; c++)
             for (int y = 0; y < h; y++) {
                 int sy = y0 + y - MARGIN; sy = sy < 0 ? 0 : sy >= fh ? fh - 1 : sy;
-                const uint8_t *row = j->src + (ptrdiff_t)ROW(2 * sy + c) * j->sp;
-                float *o = a + (size_t)c * stride * h + (size_t)y * stride;
-                for (int x = -GUARD; x < w + GUARD; x++) {
-                    int sx = x0 + x - MARGIN; sx = sx < 0 ? 0 : sx >= j->w ? j->w - 1 : sx;
-                    o[x] = (load(row, sx, f->bits) + j->off - .5f) * 4.f;
-                }
+                float *o = a + (size_t)c * stride * h + (size_t)y * stride - GUARD;
+                load_span(j, ROW(2 * sy + c), x0 - MARGIN - GUARD, w + 2 * GUARD, o);
+                if (j->off) f->k.scale_row(o, w + 2 * GUARD, j->off, 1.f);
+                f->k.scale_row(o, w + 2 * GUARD, -.5f, 4.f);
             }
         float *cur = run_net(f, a, b, 2, DI_LAYERS, DI_DILATION, di_w[f->di - 1], di_b[f->di - 1], w, h, stride, cw, ch);
-        for (int y = 0; y < ch; y++) {
-            int gy = ROW(2 * (y0 + y) + 1);
-            const uint8_t *row = j->src + (ptrdiff_t)gy * j->sp;
-            uint8_t *out = j->dst + (ptrdiff_t)gy * j->dp;
-            for (int x = 0; x < cw; x++) {
-                int gx = x0 + x;
-                float gain = f->sx == f->sy ? f->sx : axis_gain(f, j, gx, gy);
-                float v = load(row, gx, f->bits) + j->off
-                        + gain * f->strength * .05f * cur[(size_t)(y + MARGIN) * stride + x + MARGIN];
-                if (f->overshoot >= 0) v = limit(f, j, gx, gy, v);
-                store(out, gx, v - j->off, f->bits);
-            }
-        }
+        for (int y = 0; y < ch; y++)
+            finish_row(j, ROW(2 * (y0 + y) + 1), x0, cw, cur + (size_t)(y + MARGIN) * stride + MARGIN, .05f);
     }
 #undef ROW
     free(mem);
@@ -273,26 +328,13 @@ static void do_tiles(Job *j)
         /* input tile with replicated borders (guards cover x-d and x+d) */
         for (int y = 0; y < h; y++) {
             int sy = y0 + y - MARGIN; sy = sy < 0 ? 0 : sy >= j->h ? j->h - 1 : sy;
-            const uint8_t *row = j->src + (ptrdiff_t)sy * j->sp;
-            for (int x = -GUARD; x < w + GUARD; x++) {
-                int sx = x0 + x - MARGIN; sx = sx < 0 ? 0 : sx >= j->w ? j->w - 1 : sx;
-                a[(ptrdiff_t)y * stride + x] = (load(row, sx, f->bits) + j->off - .5f) * 4.f;
-            }
+            float *o = a + (ptrdiff_t)y * stride - GUARD;
+            load_span(j, sy, x0 - MARGIN - GUARD, w + 2 * GUARD, o);
+            if (j->off) f->k.scale_row(o, w + 2 * GUARD, j->off, 1.f);
+            f->k.scale_row(o, w + 2 * GUARD, -.5f, 4.f);
         }
         float *cur = run_net(f, a, b, 1, LAYERS, DILATION, f->model->w, f->model->b, w, h, stride, cw, ch);
-        for (int y = 0; y < ch; y++) {
-            int gy = y0 + y;
-            const uint8_t *row = j->src + (ptrdiff_t)gy * j->sp;
-            uint8_t *out = j->dst + (ptrdiff_t)gy * j->dp;
-            for (int x = 0; x < cw; x++) {
-                int gx = x0 + x;
-                float in = load(row, gx, f->bits) + j->off;
-                float gain = f->sx == f->sy ? f->sx : axis_gain(f, j, gx, gy);
-                float v = in + gain * f->strength * .25f * cur[(size_t)(y + MARGIN) * stride + x + MARGIN];
-                if (f->overshoot >= 0) v = limit(f, j, gx, gy, v);
-                store(out, gx, v - j->off, f->bits);
-            }
-        }
+        for (int y = 0; y < ch; y++) finish_row(j, y0 + y, x0, cw, cur + (size_t)(y + MARGIN) * stride + MARGIN, .25f);
     }
     free(mem);
 }
@@ -331,12 +373,17 @@ static int smooth_plane(const Filter *f, uint8_t *dst, int dp, int w, int h, flo
 {
     float *img = malloc((size_t)w * h * sizeof(float));
     if (!img) return 0;
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++) img[(size_t)y * w + x] = (load(dst + (ptrdiff_t)y * dp, x, f->bits) + off) * 255.f;
-    int ok = aa_filter(img, w, h, f->aa, f->threads, f->plain_c);
+    for (int y = 0; y < h; y++) {
+        f->k.load_row(dst + (ptrdiff_t)y * dp, w, f->bits, img + (size_t)y * w);
+        f->k.scale_row(img + (size_t)y * w, w, off, 255.f);
+    }
+    int ok = aa_filter(img, w, h, f->aa, f->threads, &f->k.aa);
     if (ok)
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++) store(dst + (ptrdiff_t)y * dp, x, img[(size_t)y * w + x] * (1.f / 255.f) - off, f->bits);
+        for (int y = 0; y < h; y++) {
+            f->k.scale_row(img + (size_t)y * w, w, 0.f, 1.f / 255.f);
+            f->k.scale_row(img + (size_t)y * w, w, -off, 1.f);
+            f->k.store_row(img + (size_t)y * w, w, f->bits, dst + (ptrdiff_t)y * dp);
+        }
     free(img);
     return ok;
 }
@@ -438,25 +485,10 @@ static void set_type(Filter *f, const char *type, int factor)
     for (int i = 0; i < MODELS; i++)
         if (factor == models[i].factor && !strcmp(type, models[i].type)) f->model = &models[i];
 }
-/* opt: 0 auto, 1 plain C, 2 SSE2, 3 AVX2 (float), 4 AVX-VNNI (integer), 5 AVX-512 (float).
-   auto takes the integer path on CPUs with AVX-VNNI but no AVX-512. */
 static const char *set_opt(Filter *f, int opt)
 {
-    if (opt < 0 || opt > 5) return "nnsharpenRe: opt must be 0..5";
-#ifdef HAVE_AVX2
-    __builtin_cpu_init();
-    f->avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-    f->avx512 = __builtin_cpu_supports("avx512f");
-    if ((opt >= 3 && !f->avx2) || (opt == 4 && !__builtin_cpu_supports("avxvnni")) || (opt == 5 && !f->avx512))
-        return "nnsharpenRe: this CPU does not support the requested opt";
-    f->plain_c = opt == 1;
-    if (opt == 1 || opt == 2) f->avx2 = 0;
-    if (opt && opt != 5) f->avx512 = 0;
-    f->vnni = opt == 4 || (!opt && f->avx2 && !f->avx512 && __builtin_cpu_supports("avxvnni"));
-#else
-    if (opt > 1) return "nnsharpenRe: only opt 0 and 1 exist on this CPU";
-    f->plain_c = 1;
-#endif
+    if (opt < 0 || opt > 9 || opt == 6) return "nnsharpenRe: opt must be 0..5 or 7..9";
+    if (!pick_kernels(&f->k, opt, &f->vnni)) return "nnsharpenRe: this CPU does not support the requested opt";
     return NULL;
 }
 /* checks and last step of the setup, shared by both hosts: NULL if fine, else the error text.
