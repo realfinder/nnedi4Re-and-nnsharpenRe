@@ -22,9 +22,6 @@
 */
 /* dilated 3x3 convolution micro-kernels. in/out: planes of stride*h floats; w is a multiple of 32 */
 #include <immintrin.h>
-#define TAPS(y) \
-    int ys_[3] = { y - d < 0 ? 0 : y - d, y, y + d >= h ? h - 1 : y + d }; \
-    ptrdiff_t off[9]; for (int t = 0; t < 9; t++) off[t] = (ptrdiff_t)ys_[t / 3] * stride + (t % 3 - 1) * d;
 
 /* one AVX-512 block: N outputs x 32 pixels (2N accumulators) */
 #define BODY512(N) { \

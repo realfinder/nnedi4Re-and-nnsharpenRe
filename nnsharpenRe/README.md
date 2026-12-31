@@ -43,7 +43,8 @@ core.nnedi4re.nnedi4Re(clip, field=1).nnsharpenre.nnsharpenRe(type="di", field=1
 `xstrength`, `ystrength` (strength by direction), `chroma` (also process U/V), `field`,
 `threads` (0 = automatic: all cores, divided by the Prefetch() count on AviSynth+ or by the
 core's threads in VapourSynth),
-`opt` (0 auto, 1 plain C, 2 SSE2, 3 AVX2, 4 AVX-VNNI integer, 5 AVX-512).
+`opt` (0 auto, 1 plain C, 2 SSE2, 3 AVX2, 4 AVX-VNNI integer, 5 AVX-512, 7 SSE4.1, 8 AVX,
+9 NEON).
 
 ## What to expect
 - The `t_` models were fitted to only five pictures. Behaviour on very different material
@@ -59,13 +60,13 @@ core's threads in VapourSynth),
 
   Real video may gain less. `di` rarely breaks thin lines but can still fade them a little;
   `strength=0.5` fades them less. `di_photo` can cut thin connections.
-- It is a heavy filter. AVX2 is strongly recommended.
+- It is a heavy filter. AVX2 or better is strongly recommended.
 
 ## Speed
 On CPUs with AVX-VNNI and no AVX-512 the integer code is about 1.3x faster than the AVX2
 float code, and its output differs from it by at most 1 level on real pictures (more on
 random noise). CPUs with AVX-512 use the float code, which is as fast there. AVX2 without
-AVX-VNNI is unchanged. `opt=1`, `2`, `3` or `5` gives the float result. The plain C path
+AVX-VNNI is unchanged. `opt=1`, `2`, `3`, `5`, `7`, `8` or `9` gives the float result. The plain C path
 (`opt=1`) is a reference and runs on other CPUs; it is very slow.
 
 ## Status

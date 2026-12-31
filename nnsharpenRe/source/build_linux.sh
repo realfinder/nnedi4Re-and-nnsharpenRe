@@ -6,4 +6,4 @@ case $($CC -dumpmachine) in
     x86_64*|i?86*) F="-Wa,-muse-unaligned-vector-move" ;;
     *) F="-ffp-contract=off" ;;   # no fused multiply-add: same output as the C path on x86
 esac
-$CC -O3 -std=gnu11 -Wno-psabi -shared -fPIC -I. $F nnsharpenRe.c -o nnsharpenRe.$EXT -lpthread -ldl -lm
+$CC -O3 -fno-math-errno -fno-trapping-math -std=gnu11 -Wno-psabi -shared -fPIC -I. $F nnsharpenRe.c -o nnsharpenRe.$EXT -lpthread -ldl -lm

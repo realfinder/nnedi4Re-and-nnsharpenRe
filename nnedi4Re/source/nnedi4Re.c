@@ -46,6 +46,9 @@
 #include "weights.h"
 
 #define PSC 8
+typedef float v4 __attribute__((vector_size(16)));
+typedef float v4u __attribute__((vector_size(16), aligned(4), may_alias));
+typedef int vi4 __attribute__((vector_size(16)));
 typedef float v8 __attribute__((vector_size(32)));
 typedef float v8u __attribute__((vector_size(32), aligned(4), may_alias));
 typedef int vi8 __attribute__((vector_size(32)));
@@ -53,11 +56,6 @@ typedef int vi8 __attribute__((vector_size(32)));
 static inline __attribute__((always_inline)) float hsum(v8 a)
 {
     return ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]));
-}
-static inline __attribute__((always_inline)) v8 ell8(v8 x)
-{
-    vi8 sign = (vi8)x & (int)0x80000000; v8 a = (v8)((vi8)x ^ sign);
-    return x / (a + 1.f);
 }
 #define TARGET
 #define SUFFIX(n) n##_base
@@ -67,30 +65,58 @@ static inline __attribute__((always_inline)) v8 ell8(v8 x)
 __attribute__((target("avx512f"), force_align_arg_pointer))
 static void dots_avx512(const float *x, const float *w, int n, int len, float *r)
 {
-    for (int o = 0; o < n; o += 4, w += 4 * len) {
-        __m512 a[4];
-        for (int k = 0; k < 4; k++) a[k] = _mm512_setzero_ps();
+    for (int o = 0; o < n; o += 8, w += 8 * len) {
+        __m512 a[8];
+        for (int k = 0; k < 8; k++) a[k] = _mm512_setzero_ps();
         for (int i = 0; i < len; i += 16) {
             __m512 v = _mm512_loadu_ps(x + i);
-            for (int k = 0; k < 4; k++) a[k] = _mm512_fmadd_ps(v, _mm512_loadu_ps(w + k * len + i), a[k]);
+            for (int k = 0; k < 8; k++) a[k] = _mm512_fmadd_ps(v, _mm512_loadu_ps(w + k * len + i), a[k]);
         }
-        __m256 h[4];
-        for (int k = 0; k < 4; k++)
+        __m256 h[8];
+        for (int k = 0; k < 8; k++)
             h[k] = _mm256_add_ps(_mm512_castps512_ps256(a[k]),
                                  _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a[k]), 1)));
-        __m256 t = _mm256_hadd_ps(_mm256_hadd_ps(h[0], h[1]), _mm256_hadd_ps(h[2], h[3]));
-        _mm_storeu_ps(r + o, _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1)));
+        for (int k = 0; k < 8; k += 4) {
+            __m256 t = _mm256_hadd_ps(_mm256_hadd_ps(h[k], h[k + 1]), _mm256_hadd_ps(h[k + 2], h[k + 3]));
+            _mm_storeu_ps(r + o + k, _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1)));
+        }
     }
 }
 #endif
+/* DOTS: neurons per pass, as many as the registers hold */
+#define VW 4
+#ifdef NN_X86
+#define DOTS 4
+#else
+#define DOTS 8
+#endif
 #include "kern.h"
-#if defined(__x86_64__) || defined(__i386__)
+#include "rows.h"
+#ifdef NN_X86
 #undef TARGET
 #undef SUFFIX
-#define TARGET __attribute__((target("avx2,fma"), force_align_arg_pointer))
-#define SUFFIX(n) n##_avx2
+#define TARGET __attribute__((target("sse4.1"), force_align_arg_pointer))
+#define SUFFIX(n) n##_sse41
+#include "rows.h"
+#undef TARGET
+#undef SUFFIX
+#define TARGET __attribute__((target("avx"), force_align_arg_pointer))
+#define SUFFIX(n) n##_avx
+#define VW 8
+#define DOTS 8
 #include "kern.h"
-#define HAVE_AVX2 1
+#include "rows.h"
+#undef TARGET
+#undef SUFFIX
+#define TARGET __attribute__((target("avx2"), force_align_arg_pointer))
+#define SUFFIX(n) n##_avx2
+#include "rows.h"
+#undef TARGET
+#define TARGET __attribute__((target("avx2,fma"), force_align_arg_pointer))
+#define FUSED
+#define VW 8
+#define DOTS 8
+#include "kern.h"
 #endif
 
 static const int XD[7] = { 8, 16, 32, 48, 8, 16, 32 }, YD[7] = { 6, 6, 6, 6, 4, 4, 4 };
@@ -120,14 +146,33 @@ static avs_is_444_func p_is444;
 static avs_is_yuva_func p_is_yuva;
 static avs_is_planar_rgba_func p_is_rgba;
 
+/* the kernels of one instruction set */
 typedef struct {
-    int field, dh, proc[4] /* [3]: alpha, always 0 */, alpha, nsize, nns, qual, pscrn, dilate, threads, mt, bits, avx2, avx512f, c, rgb, border;
+    float (*predict)(const float *top, int stride, int xd, int yd, int plen, const float *wt, int n, int avx512);
+    void (*ps1)(const float *const rows[4], int w, const float *wt, const float *bias, float *out, int stride);
+    void (*ps2)(const float *in, int stride, int w, const float *w2, const float *b2, const float *w3, float b3, float *out);
+    void (*load_row)(const uint8_t *restrict src, int n, int bits, float *restrict o);
+    void (*store_row)(const float *restrict v, int n, int bits, uint8_t *restrict dst);
+    void (*byte_row)(const float *restrict s, int n, uint8_t *restrict o);
+    void (*cubic_row)(const float *const rows[4], int n, float *restrict o);
+    void (*cubic_row8)(const uint8_t *r0, int fs, int n, uint8_t *restrict o);
+    void (*dilate_mask)(uint8_t *mask, int w, int r, uint8_t *t);
+    /* nnedi3's integer prescreeners, a whole row: mask[x] = 1 where cubic is enough */
+    void (*prescreen_old)(const uint8_t *r0, int fs, int w, const int16_t *ws, uint8_t *mask);
+    void (*prescreen_new)(const uint8_t *r0, int fs, int w, const int16_t *ws, uint8_t *mask);
+    void (*extract)(const uint8_t *src, int stride, int xd, int yd, float *mstd, float *input);
+    void (*combine)(float *t, int n, float *mstd);
+    void (*dot)(const float *, const float *, float *, const intptr_t, const intptr_t, const float *);
+} Kernels;
+
+typedef struct {
+    int field, dh, proc[4] /* [3]: alpha, always 0 */, alpha, nsize, nns, qual, pscrn, dilate, threads, mt, bits, avx512f, rgb, border;
     float thresh;
     const float *w[2];          /* predictor weights (padded to a multiple of 8 per neuron) */
     float *wbuf[2];
     int len, plen;
     int16_t *ips, *iw[2];     /* 8-bit path */
-    void (*dot)(const float *, const float *, float *, const intptr_t, const intptr_t, const float *);
+    Kernels k;
 } Filter;
 
 typedef struct {
@@ -141,23 +186,15 @@ typedef struct {
 #include "fast.h"
 #if defined(__x86_64__) || defined(__i386__)
 #include "dot_x86.h"
+#include "prescreen_x86.h"
 #endif
+#ifdef NN_NEON
+#include "neon.h"
+#endif
+#include "kernels.h"
 #define PADX 32
 #define PADY 4
 
-static float load(const uint8_t *row, int x, int bits)
-{
-    if (bits == 8) return row[x];
-    if (bits == 32) return ((const float *)row)[x] * 255.f;
-    return ((const uint16_t *)row)[x] * (1.f / (1 << (bits - 8)));
-}
-static void store(uint8_t *row, int x, float v, int bits)
-{
-    if (bits == 32) { ((float *)row)[x] = v * (1.f / 255.f); return; }
-    float s = v * (1 << (bits - 8)), mx = (float)((1 << bits) - 1);
-    s = s < 0 ? 0 : s > mx ? mx : s;
-    if (bits == 8) row[x] = (uint8_t)(s + .5f); else ((uint16_t *)row)[x] = (uint16_t)(s + .5f);
-}
 static int reflect(int i, int n)
 {
     if (n == 1) return 0;
@@ -166,53 +203,19 @@ static int reflect(int i, int n)
     return i < n ? i : p - i;
 }
 
-#ifdef HAVE_AVX2
-#define CALL(fn, ...) (f->c ? fn##_c(__VA_ARGS__) : f->avx2 ? fn##_avx2(__VA_ARGS__) : fn##_base(__VA_ARGS__))
-#else
-#define CALL(fn, ...) (f->c ? fn##_c(__VA_ARGS__) : fn##_base(__VA_ARGS__))
-#endif
-
-/* pscrn 1..4: nnedi3's integer prescreeners on 8-bit copies of the rows (mask[x] = 1: cubic is enough) */
 static void prescreen8(const Filter *f, const uint8_t *r0, int fs, int w, uint8_t *mask)
 {
-    float input[2 * 296] __attribute__((aligned(16)));
-#ifdef NN_X86
-    if (!f->c) {
-        if (f->pscrn == 1) {
-            for (int x = 0; x < w; x++) {
-                nnedi3_byte2word48_SSE2(r0 + x - 5, fs / 2, input);
-                nnedi3_computeNetwork0_i16_SSE2(input, (const float *)f->ips, mask + x);
-            }
-        } else {
-            for (int x = 0; x < w; x += 4) {
-                nnedi3_byte2word64_SSE2(r0 + x - 6, fs / 2, input);
-                nnedi3_computeNetwork0new_SSE2(input, (const float *)f->ips, mask + x);
-            }
-        }
-        return;
-    }
-#endif
-    (void)input;
-    if (f->pscrn == 1)
-        for (int x = 0; x < w; x++) mask[x] = c_prescreen_old(r0 + x - 5, fs, f->ips);
-    else
-        for (int x = 0; x < w; x += 4) c_prescreen_new(r0 + x - 6, fs, f->ips, mask + x);
+    (f->pscrn == 1 ? f->k.prescreen_old : f->k.prescreen_new)(r0, fs, w, f->ips, mask);
 }
-
-/* dilate=r: a pixel also goes to the net if the prescreener picked one up to r places left or right of it.
-   Stops low-contrast slanted lines from breaking into beads where cubic and net pixels alternate. */
-static void dilate_mask(uint8_t *mask, int w, int r, int *dist)
+/* first pixel from x on that goes to the net, w if there is none; mask holds 0 and 1 */
+static inline int next_hard(const uint8_t *mask, int x, int w)
 {
-    int last = -r - 1;
-    for (int x = 0; x < w; x++) {
-        if (!mask[x]) last = x;
-        dist[x] = x - last;
+    for (uint64_t m; x + 8 <= w; x += 8) {
+        memcpy(&m, mask + x, 8);
+        if (m != 0x0101010101010101u) break;
     }
-    last = w + r;
-    for (int x = w - 1; x >= 0; x--) {
-        if (!mask[x] && dist[x] == 0) last = x;
-        if (dist[x] <= r || last - x <= r) mask[x] = 0;
-    }
+    while (x < w && mask[x]) x++;
+    return x;
 }
 
 static void do_rows(Job *j)
@@ -221,12 +224,11 @@ static void do_rows(Job *j)
     int w = j->w, stride = (w + 7) / 8 * 8 + 16, w8 = stride + 32;
     int xd = XD[f->nsize], yd = YD[f->nsize], n = NNS[f->nns];
     float *mem = calloc((size_t)stride * (PSC + 2), sizeof(float));
-    uint8_t *mem8 = malloc((size_t)w8 * 6);
+    uint8_t *mem8 = malloc((size_t)w8 * 7 + 2 * f->dilate);
     if (!mem || !mem8) { free(mem); free(mem8); j->failed = 1; return; }
     float *maps = mem + 8, *score = mem + (size_t)stride * PSC + 8;
-    uint8_t *mask = mem8 + (size_t)w8 * 4;
-    int *dist = 0;
-    if (f->dilate && f->pscrn && !(dist = malloc((size_t)w * sizeof(int)))) { free(mem); free(mem8); j->failed = 1; return; }
+    uint8_t *mask = mem8 + (size_t)w8 * 4, *work = mask + (size_t)w8 * 2;
+    float *line = score;       /* the finished row; the scores are used up by then */
 
     for (int y = j->first; y < j->h; y += 2 * j->step) {
         /* field rows above (k) and below (k+1) the line being built */
@@ -238,36 +240,27 @@ static void do_rows(Job *j)
         if (f->pscrn == 0) {
             memset(mask, 0, w);
         } else if (f->pscrn <= 4) {
-            for (int i = 0; i < 4; i++)
-                for (int x = -8; x < w + 16; x++) {
-                    float v = rows[i][x] + .5f;
-                    mem8[(size_t)i * w8 + 8 + x] = v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)v;
-                }
+            for (int i = 0; i < 4; i++) f->k.byte_row(rows[i] - 8, w + 24, mem8 + (size_t)i * w8);
             prescreen8(f, mem8 + 8, w8, w, mask);
         } else {
             const float *b = nn4_blob + PS_NEW;
             const float *r2[4] = { rows[0] - 8, rows[1] - 8, rows[2] - 8, rows[3] - 8 };
-            CALL(ps1, r2, w + 16, b, b + 160, maps - 8, stride);
-            CALL(ps2, maps, stride, w, b + 168, b + 488, b + 496, b[504], score);
+            f->k.ps1(r2, w + 16, b, b + 160, maps - 8, stride);
+            f->k.ps2(maps, stride, w, b + 168, b + 488, b + 496, b[504], score);
             for (int x = 0; x < w; x++) mask[x] = !(score[x] > f->thresh);
         }
-        if (dist) dilate_mask(mask, w, f->dilate, dist);
+        if (f->dilate && f->pscrn) f->k.dilate_mask(mask, w, f->dilate, work);
         const float *top = j->fieldbuf + (ptrdiff_t)(k - (yd / 2 - 1) + PADY) * j->fstride + PADX - (xd / 2 - 1);
-        for (int x = 0; x < w; x++) {
-            float v;
-            if (!mask[x]) {
-                v = CALL(predict, top + x, j->fstride, xd, yd, f->plen, f->w[0], n, f->avx512f);
-                if (f->qual == 2)
-                    v = .5f * (v + CALL(predict, top + x, j->fstride, xd, yd, f->plen, f->w[1], n, f->avx512f));
-            } else {
-                v = (19.f * (rows[1][x] + rows[2][x]) - 3.f * (rows[0][x] + rows[3][x])) * (1.f / 32.f);
-            }
-            if (f->bits != 32) v = v < 0 ? 0 : v > 255 ? 255 : v;
-            store(out, x, v, f->bits);
+        f->k.cubic_row(rows, w, line);
+        for (int x = next_hard(mask, 0, w); x < w; x = next_hard(mask, x + 1, w)) {
+            float v = f->k.predict(top + x, j->fstride, xd, yd, f->plen, f->w[0], n, f->avx512f);
+            if (f->qual == 2) v = .5f * (v + f->k.predict(top + x, j->fstride, xd, yd, f->plen, f->w[1], n, f->avx512f));
+            line[x] = v;
         }
+        f->k.store_row(line, w, f->bits, out);
     }
 
-    free(dist); free(mem); free(mem8);
+    free(mem); free(mem8);
 }
 /* 8-bit rows: nnedi3's integer pipeline */
 static void do_rows8(Job *j)
@@ -276,28 +269,22 @@ static void do_rows8(Job *j)
     int w = j->w, w16 = (w + 15) & ~15, fs = j->fstride;    /* fstride: bytes of one field row */
     const uint8_t *fb = (const uint8_t *)j->fieldbuf;
     int xd = XD[f->nsize], yd = YD[f->nsize], nns = NNS[f->nns];
-    uint8_t *mem = malloc((size_t)(w16 + 64) * 4 + (PSC + 2) * (size_t)(w16 + 32) * sizeof(float) + 64);
+    uint8_t *mem = malloc((size_t)(w16 + 64) * 3 + 2 * f->dilate + 16);
     if (!mem) { j->failed = 1; return; }
-    uint8_t *mask = mem + ((-(uintptr_t)mem) & 15), *line = mask + w16 + 64;
+    uint8_t *mask = mem + ((-(uintptr_t)mem) & 15), *line = mask + w16 + 64, *work = line + w16 + 64;
     float input[2 * 296] __attribute__((aligned(16)));
     float temp[2 * 256] __attribute__((aligned(16)));
     float mstd[4] __attribute__((aligned(16)));
     int stride = (w + 7) / 8 * 8 + 16;
-    float *fm = (float *)(line + w16 + 64), *frows = fm, *maps = 0, *score = 0;
+    float *frows = 0, *maps = 0, *score = 0;
     if (f->pscrn == 5) {   /* float rows and score buffers for the nnedi4 prescreener */
         frows = malloc((size_t)stride * (4 + PSC + 1) * sizeof(float));
         if (!frows) { free(mem); j->failed = 1; return; }
         maps = frows + 4 * stride + 8; score = frows + (size_t)(4 + PSC) * stride;
     }
-    int *dist = 0;
-    if (f->dilate && f->pscrn && !(dist = malloc((size_t)w * sizeof(int)))) {
-        if (f->pscrn == 5) free(frows);
-        free(mem); j->failed = 1; return;
-    }
     for (int y = j->first; y < j->h; y += 2 * j->step) {
         int k = j->off ? (y - 1) / 2 : y / 2 - 1;
         const uint8_t *r0 = fb + (ptrdiff_t)(k - 1 + PADY) * fs + PADX;   /* 2 field rows above the line .. */
-        const uint8_t *r1 = r0 + fs;
         if (f->pscrn == 0) {
             memset(mask, 0, w16);
         } else if (f->pscrn <= 4) {
@@ -310,43 +297,18 @@ static void do_rows8(Job *j)
                 for (int x = -8; x < stride - 8; x++) frows[i * stride + 8 + x] = s[x];
                 r2[i] = frows + i * stride;
             }
-            CALL(ps1, r2, w + 16, b, b + 160, maps - 8, stride);
-            CALL(ps2, maps, stride, w, b + 168, b + 488, b + 496, b[504], score);
+            f->k.ps1(r2, w + 16, b, b + 160, maps - 8, stride);
+            f->k.ps2(maps, stride, w, b + 168, b + 488, b + 496, b[504], score);
             for (int x = 0; x < w; x++) mask[x] = !(score[x] > f->thresh);
         }
-        if (dist) dilate_mask(mask, w, f->dilate, dist);
-        /* cubic where the mask is set, 255 as a placeholder elsewhere */
-        {
-            const uint8_t *s0 = r0, *s1 = r0 + fs, *s2 = r0 + 2 * fs, *s3 = r0 + 3 * fs;
-            int vw = 0;
-#ifdef NN_X86
-            if (!f->c && (vw = w & ~15)) nnedi3_processLine0_SSE2(mask, vw, line, r0, fs / 2);
-#endif
-            for (int x = vw; x < w; x++) {
-                int v = (19 * (s1[x] + s2[x]) - 3 * (s0[x] + s3[x]) + 16) >> 5;
-                line[x] = v < 0 ? 0 : v > 254 ? 254 : v;
-            }
-        }
-        (void)r1;
+        if (f->dilate && f->pscrn) f->k.dilate_mask(mask, w, f->dilate, work);
+        f->k.cubic_row8(r0, fs, w, line);
         const uint8_t *top = r0 + (ptrdiff_t)(1 - (yd / 2 - 1)) * fs - (xd / 2 - 1);
-        for (int x = 0; x < w; x++) {
-            if (mask[x]) continue;
-#ifdef NN_X86
-            if (!f->c) {
-                if (f->avx2) extract_avx2(top + x, fs, xd, yd, mstd, input);
-                else nnedi3_extract_m8_i16_SSE2(top + x, fs / 2, xd, yd, mstd, input);
-            } else
-#endif
-            c_extract(top + x, fs, xd, yd, mstd, input);
+        for (int x = next_hard(mask, 0, w); x < w; x = next_hard(mask, x + 1, w)) {
+            f->k.extract(top + x, fs, xd, yd, mstd, input);
             for (int q = 0; q < f->qual; q++) {
-                f->dot(input, (const float *)f->iw[q], temp, 2 * nns, xd * yd, mstd + 2);
-#ifdef NN_X86
-                if (!f->c) {
-                    if (f->avx2) combine_avx2(temp, nns, mstd);
-                    else { nnedi3_e0_m16_SSE2(temp, nns); nnedi3_weightedAvgElliottMul5_m16_SSE2(temp, nns, mstd); }
-                } else
-#endif
-                c_combine(temp, nns, mstd);
+                f->k.dot(input, (const float *)f->iw[q], temp, 2 * nns, xd * yd, mstd + 2);
+                f->k.combine(temp, nns, mstd);
             }
             float v = mstd[3] / f->qual;
             int iv = (int)(v + .5f);
@@ -354,8 +316,7 @@ static void do_rows8(Job *j)
         }
         memcpy(j->dst + (ptrdiff_t)y * j->dp, line, w);
     }
-    if (f->pscrn == 5) free(frows);
-    free(dist); free(mem);
+    free(frows); free(mem);
 }
 
 typedef struct { Job job[3]; int n; } Task;    /* one thread's share of every plane */
@@ -391,7 +352,9 @@ static int prepare_plane(const Filter *f, const uint8_t *src, int sp, uint8_t *d
             for (int x = w; x < fstride - PADX; x++) o[x] = row[reflect(x, w)];
         } else {
             float *o = fb + (ptrdiff_t)(i + PADY) * fstride + PADX;
-            for (int x = -PADX; x < fstride - PADX; x++) o[x] = load(row, reflect(x, w), f->bits);
+            f->k.load_row(row, w, f->bits, o);
+            for (int x = 1; x <= PADX; x++) o[-x] = o[reflect(-x, w)];
+            for (int x = w; x < fstride - PADX; x++) o[x] = o[reflect(x, w)];
         }
         if (i >= 0 && i < fh)
             memcpy(dst + (ptrdiff_t)(2 * i + keep) * dp, row, (size_t)w * bpp);
@@ -573,27 +536,11 @@ static const char *check_args(const Filter *f)
     if (double_rate(f) && f->dh) return "nnedi4Re: dh cannot be used with field -2, 2 or 3";
     return NULL;
 }
-/* opt: 0 auto, 1 plain C, 2 SSE2, 3 AVX2, 4 AVX-VNNI, 5 AVX-512, 6 AVX-512 VNNI */
+/* opt: 0 auto, 1 plain C, 2 SSE2, 3 AVX2, 4 AVX-VNNI, 5 AVX-512, 6 AVX-512 VNNI, 7 SSE4.1, 8 AVX, 9 NEON */
 static const char *set_opt(Filter *f, int opt)
 {
-    if (opt < 0 || opt > 6) return "nnedi4Re: opt must be 0..6";
-#ifdef NN_X86
-    __builtin_cpu_init();
-    f->avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-    f->avx512f = __builtin_cpu_supports("avx512f");
-    if ((opt >= 3 && !f->avx2) || (opt == 4 && !__builtin_cpu_supports("avxvnni"))
-        || (opt >= 5 && !(f->avx512f && __builtin_cpu_supports("avx512bw")))
-        || (opt == 6 && !__builtin_cpu_supports("avx512vnni")))
-        return "nnedi4Re: this CPU does not support the requested opt";
-    f->c = opt == 1;
-    if (opt == 1 || opt == 2) f->avx2 = 0;
-    if (opt && opt < 5) f->avx512f = 0;
-    f->dot = f->c ? c_dot : pick_dot(f->avx2, opt);
-#else
-    if (opt > 1) return "nnedi4Re: only opt 0 and 1 exist on this CPU";
-    f->c = 1; f->avx2 = f->avx512f = 0;
-    f->dot = c_dot;
-#endif
+    if (opt < 0 || opt > 9) return "nnedi4Re: opt must be 0..9";
+    if (!pick_kernels(&f->k, opt, &f->avx512f)) return "nnedi4Re: this CPU does not support the requested opt";
     return NULL;
 }
 /* last step of the setup, after check_args; msg receives the text of a missing weights file */
